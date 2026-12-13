@@ -123,6 +123,17 @@ def test_overlap_label_covered_by_a_badge(gap):
     assert covered and "Most" in covered[0]["text"]
 
 
+def test_overlap_label_covered_by_a_badge_read_as_two_lines():
+    """DirectML reads the demo's "Team plan" under its badge as two lines, "Tear" reaching 9 px into the badge (CPU
+    reads one line). The badge pixels inside that short label's box outnumber its letters: they are the surface, not
+    the label's ink colour."""
+    im = Image.open(Path(__file__).resolve().parents[1] / "docs" / "demo" / "pricing.png").convert("RGB")
+    lines = [{"box": [502, 279, 551, 302], "text": "Tear", "confidence": 0.994},
+             {"box": [542, 278, 638, 300], "text": "Most popular", "confidence": 1.0}]
+    covered = [c for c in found(im, ["overlap"], lines=lines) if c.get("evidence", {}).get("kind") == "covered"]
+    assert covered and covered[0]["severity"] == "high" and "Most popular" in covered[0]["text"]
+
+
 @pytest.mark.parametrize("gap", [4, 10, 24])
 def test_overlap_label_beside_a_badge_is_quiet(gap):
     im, _ = badge_over_label(gap)

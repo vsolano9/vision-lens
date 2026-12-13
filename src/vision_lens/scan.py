@@ -407,10 +407,16 @@ def _crossing_edge(steps):
 
 
 def _foreign_to_ink(px, bg, colour):
-    """True when `colour` is not the colour of the letters in `px` (drawn on `bg`): a bold stem, or a key chip filled in
-    the text's own colour, is part of the line, not something laid over it."""
-    letters = px[np.abs(px - bg).max(-1) > 80]
-    return len(letters) > 0 and np.abs(np.median(letters, axis=0) - colour).max() > 60
+    """True when the letters in `px` (drawn on `bg`) are not in `colour`: a bold stem, or a key chip filled in the
+    text's own colour, is part of the line, not something laid over it. Pixels on the way from `bg` to `colour` (that
+    colour itself, edge blends, the surface's own pixels inside the line's box) say nothing about the letters, so the
+    letters are what stands off that line."""
+    bg, colour = np.asarray(bg, np.float32), np.asarray(colour, np.float32)
+    ink = px[np.abs(px - bg).max(-1) > 80]
+    way = colour - bg
+    t = np.clip((ink - bg) @ way / max(float(way @ way), 1.0), 0, 1)
+    off = np.abs(ink - (bg + t[:, None] * way)).max(-1) > 60
+    return len(ink) > 0 and off.sum() >= 0.2 * len(ink)
 
 
 def _covered_end(ctx, a, c):
@@ -455,7 +461,9 @@ def _surface_inside(ctx, ln):
     None. The reader often reads a label and the badge drawn over its end as one line ("Team plaMost popular")."""
     l, t, r, b = ln.tight
     rows = ctx.rgb[t + (b - t) // 4:b - (b - t) // 4, l:r].astype(np.float32)
-    if ln.noise > 6 or rows.shape[0] < 3 or rows.shape[1] < 24:     # on a photo or texture, flat patches are scenery
+    # Sure text only (art can read as a gibberish line), on a plain background: on a photo or texture, flat patches are
+    # scenery.
+    if not ln.sure or ln.noise > 6 or rows.shape[0] < 3 or rows.shape[1] < 24:
         return None
     med = np.median(rows, axis=0)                                  # per column
     share = (np.abs(rows - med).max(-1) <= 24).mean(0)

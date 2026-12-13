@@ -8,17 +8,18 @@ and score the engine, so you can rerun them on your own folder of screenshots. "
 ## Defect checks, held-out split
 
 `bench/detectors.py` on 120 real captures and renders plus 240 planted defects, each with a clean twin. Fonts, words,
-images and seeds differ from the dev split that thresholds were tuned on. The engine was scored on this split four
+images and seeds differ from the dev split that thresholds were tuned on. The engine was scored on this split five
 times, each after changes tuned on dev only (local contrast windows, 1 px rim allowance, the second-baseline rule;
-last, the covered-text rule and unsoftened cuts at container edges).
+then the covered-text rule and unsoftened cuts at container edges; last, the same covered-text rule for text read
+as two lines).
 
 | | Before | Now |
 | --- | ---: | ---: |
 | Recall on planted defects | 0.492 | 0.833 |
 | Alarms on clean twins | 0.013 | 0.008 |
-| High/medium candidates on untouched images | 556 | 314 |
+| High/medium candidates on untouched images | 556 | 313 |
 | Untouched images with any candidate | 86 | 48 |
-| Scan seconds, median / p90 | 1.72 / 3.47 | 0.86 / 2.31 |
+| Scan seconds, median / p90 | 1.72 / 3.47 | 0.82 / 2.43 |
 
 One loss: contrast on a panel went from 24 to 22 of 24. Both misses are text the reader does not find, below about
 1.5:1. Candidates on untouched images are not all false: many are real low-contrast text, and cuts at a container edge are
