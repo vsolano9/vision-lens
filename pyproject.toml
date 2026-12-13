@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vision-lens"
+version = "0.1.0"
+description = "Exact local eyes for coding agents: one MCP call turns a screenshot into text with boxes, measured UI defects and magnified crops."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSES/*"]
+authors = [{ name = "Victor Solano" }]
+requires-python = ">=3.11"
+keywords = ["mcp", "model-context-protocol", "screenshot", "visual-qa", "ocr", "ui-testing", "accessibility", "agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Multimedia :: Graphics",
+]
+dependencies = [
+    "mcp>=2.3,<3",
+    "pydantic>=2.11,<3",
+    "Pillow>=12.0",
+    "pillow-heif>=1.0",
+    "numpy>=2.2",
+    "scipy>=1.15",
+    "opencv-python-headless>=4.11",
+    "onnxruntime-directml>=1.22; sys_platform == 'win32'",
+    "onnxruntime>=1.22; sys_platform != 'win32'",
+    "av>=14",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "psutil>=6,<8", "markdown-it-py>=3", "linkify-it-py>=2", "ruff>=0.17,<0.18"]
+
+[project.scripts]
+vision-lens = "vision_lens.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/vsolano9/vision-lens"
+Issues = "https://github.com/vsolano9/vision-lens/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vision_lens"]
+artifacts = ["src/vision_lens/models/*.onnx"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/vision_lens/*.py", "tests", "bench", "docs", "README.md", "LICENSE", "LICENSES", "THIRD_PARTY_NOTICES.md"]
+exclude = ["src/vision_lens/models"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+# Rules listed, and ruff pinned to one minor in the dev extra, so a new release cannot change what CI checks. The
+# code names box sides l, t, r, b and keeps short statements on one line.
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E701", "E702", "E731", "E741"]

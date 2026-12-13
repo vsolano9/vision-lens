@@ -1,0 +1,199 @@
+# How Vision Lens was measured
+
+Everything below was measured on Windows 11 with Python 3.13 in December 2026. The real screenshots and renders behind
+it are private captures and are not in this repository; `bench/` holds the scripts that plant defects with clean twins
+and score the engine, so you can rerun them on your own folder of screenshots. "Before" is the previous internal version
+(eleven separate tools per inspection instead of one `lens_look`).
+
+## Defect checks, held-out split
+
+`bench/detectors.py` on 120 real captures and renders plus 240 planted defects, each with a clean twin. Fonts, words,
+images and seeds differ from the dev split that thresholds were tuned on. The engine was scored on this split four
+times, each after changes tuned on dev only (local contrast windows, 1 px rim allowance, the second-baseline rule;
+last, the covered-text rule and unsoftened cuts at container edges).
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Recall on planted defects | 0.492 | 0.833 |
+| Alarms on clean twins | 0.013 | 0.008 |
+| High/medium candidates on untouched images | 556 | 314 |
+| Untouched images with any candidate | 86 | 48 |
+| Scan seconds, median / p90 | 1.72 / 3.47 | 0.86 / 2.31 |
+
+One loss: contrast on a panel went from 24 to 22 of 24. Both misses are text the reader does not find, below about
+1.5:1. Candidates on untouched images are not all false: many are real low-contrast text, and cuts at a container edge are
+no longer softened when the reader still reads the words, because that confidence moved with the cut's depth and the
+inference device. On the dev split, text inference on the CPU (Linux, macOS, `VISION_LENS_DEVICE=cpu`) scored within
+0.01 of DirectML on recall and within 4% on candidates.
+
+## A full inspection through stdio
+
+The same 20 real images, machine about half loaded by other work, two runs each (second run shown).
+Before: open, scan, overview, every tile, every candidate, report, close. Now: one `lens_look`.
+
+| Per image | Before | Now |
+| --- | ---: | ---: |
+| Calls, median | 11 | 1 |
+| Tool time, median / p90 | 1.45 / 3.34 s | 0.65 / 1.87 s |
+| Reply text, median | 14,940 characters | 441 characters |
+| Pictures, median | 7 | 1 |
+
+First answer after a cold start: 2.9 and 3.9 s before, 4.6 and 2.1 s now (it varies with machine load).
+
+## Agents doing the work
+
+The same prompts, pictures and model for both servers, headless sessions.
+
+Finding defects : 10 planted defects and 3 clean twins from the held-out material.
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Plants found | 10 of 10 | 9 of 10 |
+| Twins accused at the plant's place | 1 of 3 | 1 of 3 |
+| Tool calls, median | 5 | 2 |
+| Input tokens, median | 202,000 | 113,000 |
+| Time, median | 20 s | 18 s |
+
+The miss is a seam inside a contact sheet of many small pictures. The accused twin holds a real chip over its text. The
+sample is too small to call either server better at finding defects; the saving in calls and tokens is clear.
+
+Everyday questions : click target, spacing and contrast, what changed, a moment in a video, 3 runs
+each, with Bash and Read allowed as well.
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Right answers | 12 of 12 | 12 of 12 |
+| Tool calls in total | 31 | 16 |
+| Output tokens in total | 10,900 | 6,000 |
+| Time in total | 214 s | 178 s |
+
+The video question went from 4-6 calls to 1. Where one plain Read or one script already answered (click, changes), the
+new tool is no faster. The first build answered 6 of 8: `find` gave the label's centre instead of the button's, fixed.
+Dollar costs are left out because prompt-cache misses on the first runs dominate them.
+
+## Finding an asset
+
+`bench/assets.py`: colour glyphs of the system emoji font at 14 to 60 px in real captures, every fourth copy dimmed to
+50, 65 or 80%, six copies of a second glyph in each picture, 60 pictures per split. Every second code point belongs to
+`dev`, the others to `test`, and the captures and seeds differ too. The matcher was finished before this benchmark existed
+and was tuned on neither split.
+
+| | Copies found | Wrong places | Time per asset, median / longest |
+| --- | ---: | ---: | ---: |
+| `dev`, 60 pictures | 508 of 538 | 21 | 2.9 / 11.1 s |
+| `test`, 60 pictures | 470 of 498 | 4 | 2.7 / 8.8 s |
+| 24 item icons of a real game in three inventory screenshots, looked at while building | 93 of 93 | 0 | |
+| 60 real game icons never used before, searched in three real screenshots that do not show them | none to find | 0 (3 unsure) | |
+
+By brightness, on `test`: 390 of 395 copies at full brightness, 37 of 40 at 80%, 23 of 29 at 65%, 20 of 34 at half. Up to
+1 GB while it runs, with the machine nearly fully loaded. The true one of five versions of an icon was about 2 levels of
+255 off in colour, the nearest rival 8 to 12.
+
+The rules were first set on 24 named glyphs over dev captures and scored on held-out seeds of the same glyphs (268 of 269);
+that set was too easy, so `bench/assets.py` replaced it. Tried and not kept: a score that lays the asset over its own
+background at one brightness, in closed form. On `dev` it found 514 of 538 with 3 wrong in 1.8 s; on `test` only 457 of
+498. Retrying darker places from a lower score found 1 more copy in 264.
+
+Agents (one fixed model, Bash and Read allowed, the paths of the picture and the asset given). "Before" is commit b584f25, run
+from its own environment.
+
+| Count every copy, four 4K pictures, 106 copies, built while developing | No tool | Before | Now |
+| --- | ---: | ---: | ---: |
+| Copies found | 96 | 81 | 105 |
+| Tool calls in total | 18 | 47 | 8 |
+| Input tokens in total | 768,000 | 2,015,000 | 474,000 |
+| Time in total | 236 s | 1,313 s | 91 s |
+
+One run on the old server ended without an answer after 590 s. The first build of the matcher made agents worse at 1080p
+(37 of 43): it said how far the colours of a dimmed copy were off but not why, so they threw true copies out. It now says
+"shown darker (0.80x), otherwise the same".
+
+A fresh set made after the matcher was finished: four 4K pictures of `test` captures, copies of 14 to 30 px, glyphs no
+rule was set on (a coin among medals, a parcel among gifts, a wrench among gears, bees among butterflies), 122 copies,
+every fifth dimmed to 70%.
+
+| Count every copy, held out | No tool | Before | Now |
+| --- | ---: | ---: | ---: |
+| Copies found | 113 | 119 | 113 |
+| Tool calls in total | 33 | 25 | 9 |
+| Tokens in total | 1,186,000 | 1,079,000 | 533,000 |
+| Time in total | 693 s | 633 s | 122 s |
+
+Five times faster and half the tokens, but not more accurate here: on the wrench the matcher found 26 of 33 thin copies and
+the agent took its count, where agents scripting their own search found 30 and 31.
+
+## Naming small things
+
+Twelve unrelated glyphs of 14 to 26 px hidden in each 4K picture; the agent has to notice, name and place them.
+
+| | No tool | Before | Now |
+| --- | ---: | ---: | ---: |
+| Four pictures, 48 glyphs, built while developing: named and placed | 32 | 36 | 38 |
+| Tool calls in total | 15 | 38 | 12 |
+| Six pictures of `test` captures, 72 glyphs, held out: named and placed | 63 | 67 | 69 |
+| Tool calls in total | 19 | 190 | 19 |
+| Tokens in total | 1,026,000 | 5,124,000 | 1,280,000 |
+| Time in total | 149 s | 340 s | 211 s |
+
+The naming is a little better and ten times fewer calls than before. A magnified look of every small thing found was tried
+on the held-out set and did worse (56 of 72). Agents read positions straight off the pixels, so the 41 px ruler margin
+shifted their boxes: looks come without rulers now. Smooth instead of blocky magnification made no difference.
+
+## Counting by example, 2026-12-12
+
+`lens_look(like=[box])` takes a box around one copy instead of an asset file, cuts the thing from its backdrop (GrabCut)
+and searches it like an asset.
+
+`bench/assets.py --example`: the asset benchmark above, but the matcher gets a rough box around one copy, the way an agent
+draws it: a full-brightness copy of at least 24 px, each side loosened by up to a quarter of its size. "Loosely placed"
+counts a copy whose centre is within a quarter of its width plus height (at least 6 px).
+
+| | Copies found | Wrong places | Loosely placed: found, wrong | Time per example, median / longest |
+| --- | ---: | ---: | ---: | ---: |
+| `dev`, 60 pictures | 491 of 538 | 27 | 509, 9 | 3.7 / 16.6 s |
+| `test`, 60 pictures | 469 of 498 | 10 | 479, 0 | 4.5 / 18.5 s |
+| `test` with the asset file instead | 470 of 498 | 4 | 470, 4 | 2.7 / 9.0 s |
+
+Every wrong place on `test` is a true copy with its box too tight or too loose. A cut is less exact than a file: parts in
+the backdrop's colours are not compared, so a box can come out short.
+
+`test` was scored three times. The first time it found 470 copies but put 71 in wrong places, 63 of them on one picture:
+specks below the smallest size searched counted as copies and voted the example's own parts out. Three guards were then
+set on `dev`: no copy below the smallest size searched; only copies drawn alike or darker vote on what repeats; and a
+copy whose colours are more than 18 levels off counts as unsure (on `dev`, 99% of true copies were within 16). The second
+score was 468 found, 10 wrong. The third came after the agent run below exposed a fault: 469 found, 10 wrong.
+
+Agents (one fixed model, Bash and Read allowed, given the picture's path and the box). The first set is six pictures of `test`
+captures, made after the matcher was finished: four at 4K and two at 1080p, 121 copies of 16 to 40 px, every fifth
+dimmed to 70%, and a second glyph placed as a decoy. Its first run found 110 of 121. On one picture the boxed white bunny
+sat on a pale panel, and its own face was taken for backdrop showing through and left out of the comparison (12 of 22
+found). The rule now needs at least half of the thing to differ from the backdrop, and the boxed copy always counts. That
+set is no longer held out, so a second set was made after the fix with another seed.
+
+| | First set, 121 copies, No tool | Now | Second set, 131 copies, held out, No tool | Now |
+| --- | ---: | ---: | ---: | ---: |
+| Copies found | 119 | 115 | 129 | 129 |
+| Extra boxes | 2 | 0 | 0 | 0 |
+| Tool calls in total, one tool search per run included | 47 | 12 | 14 | 12 |
+| Tokens in total | 2,003,000 | 744,000 | 767,000 | 744,000 |
+| Time in total / longest picture | 1,031 / 651 s | 140 / 33 s | 141 / 66 s | 138 / 27 s |
+
+On a clear picture the model's own eyes are enough: on the second set, four of the six no-tool runs answered after a
+single Read. The tool pays off where agents start scripting, which took 4.5 and 11 minutes on two pictures of the first set;
+the tool took 33 s at most and drew no extra boxes. Accuracy is not better: the bunny picture is still at 17 of 22.
+
+Known misses, by example: parts of the thing in its backdrop's colours, which shorten its box (a bulb's grey base); thin
+or blended edges (a knot); everything the asset file misses as well (a plunger on `dev`). When most copies come back
+unsure, boxing a copy that stands out from its backdrop helps.
+
+## Memory per server process
+
+Committed before: up to 3.5 GB. Now 66 MB at start, about 370 MB at rest, about 2.8 GB only while reading text on the
+GPU; the models are released after 60 s without a call. On the CPU path about 244 MB.
+
+## Known misses
+
+Assets: a turned, mirrored, half covered or recoloured copy, a copy that hardly differs from what is behind it, one shown
+at half brightness or darker (20 of 34 found), a thin one on a busy background, one below 12 px. Defects: text below about 1.5:1 contrast that the reader cannot see either, a line cut to less than half its height, a cut
+exactly between two words, a flat hole inside flat UI. Cyrillic, Arabic, Hebrew, Hangul and Thai text is not read.
+

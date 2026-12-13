@@ -1,0 +1,143 @@
+# Vision Lens
+
+**Give your coding agent real eyes.** One MCP call turns a screenshot into what an agent can actually check: every line
+of text with its box, the UI defects measured in pixels (cut labels, text under other elements, low contrast,
+misalignment, seams, blank areas) and a sheet of magnified crops of each one. It runs entirely on your machine.
+
+![lens_look on a pricing page: five findings boxed on the screenshot and listed below](docs/demo/hero.png)
+
+The page above ([source](docs/demo/pricing.html)) has four bugs an agent usually waves through when it is handed a plain
+screenshot: a button label cut by its button, a badge covering the plan name, light grey notes at 1.7:1 contrast and a
+truncated footer. `lens_look` reports the first three as high findings and the truncated footer as a low one, with exact
+boxes, in about a second.
+
+## Why
+
+Agents are now good at writing UI and bad at checking it. A whole screenshot at one glance hides a cut letter, a 2 px
+offset or grey-on-white text, and models resize big screenshots before they see them. Vision Lens gives the agent:
+
+- **Pixels at native scale.** Each picture is sized to the budget of the model reading it (Claude Code, Codex, or a
+  strict default that fits any model), split into native-scale parts when it would otherwise be shrunk.
+- **Text with coordinates.** A local OCR model reads every line and returns `[left, top, right, bottom)` boxes, so the
+  agent can name, click and measure instead of guessing.
+- **Measured defects, not vibes.** Detectors for clipping, overlap, contrast (WCAG), alignment, artifacts and blank
+  regions, each verified against a planted defect at startup. Findings are measurements; the agent judges each one.
+- **One call for the usual question.** "Is this screen right?" is `lens_look`; zooms, asset search, before/after diffs
+  and video frames are arguments of the same call or one more tool.
+
+Nothing is uploaded and no source file is written. Image text is treated as untrusted data, never as instructions.
+
+## Install
+
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or pip). The first start downloads the dependencies (about
+150 MB: OpenCV, ONNX Runtime, SciPy, PyAV); the OCR model ships inside the package.
+
+**Claude Code**
+
+```sh
+claude mcp add vision-lens -- uvx vision-lens serve
+```
+
+**Codex**
+
+```sh
+codex mcp add vision-lens -- uvx vision-lens serve
+```
+
+**Cursor, Windsurf, Claude Desktop, VS Code and other MCP clients**: add a stdio server:
+
+```json
+{
+  "mcpServers": {
+    "vision-lens": { "command": "uvx", "args": ["vision-lens", "serve"] }
+  }
+}
+```
+
+Prefer a fixed install? `uv tool install vision-lens` (or `pip install vision-lens`), then use `vision-lens serve` as
+the command. Run `uvx vision-lens --version` once to warm the cache so the first MCP start is quick.
+
+## Tools
+
+| The question | Call |
+| --- | --- |
+| Is this screen right? What does it say? | `lens_look(images=[...])`, up to 8 images per call |
+| Look closer here | `lens_look(images=[...], boxes=[[l,t,r,b], ...])` |
+| Where do I click? | `lens_look(images=[...], find=["Start"])`: the label, the button around it, the point to click |
+| Where is this icon, how many, which version? | `lens_look(images=[...], find=["/abs/path/coin.png"])`: every copy at any size |
+| How many of these are there? (no file of it) | `lens_look(images=[...], like=[[l,t,r,b]])`: box one copy, every copy is counted |
+| What does the video show at 1.5 s? | `lens_look(images=["clip.mp4"], times=[1.5])` |
+| Which colour, contrast, margin, gap? Is it centred? | `lens_measure(image, find=["Save", "Cancel"], points=[...], boxes=[...])` |
+| What changed? | `lens_compare(before, after)`: changed regions, words added, gone or moved, magnified pairs |
+| Only the text | `lens_ocr(image)` |
+| Proof that all of it was inspected | `lens_look(detail="full")`, then `lens_note(session, observation, verdicts={...}, close=true)` |
+| Exact zoom, one channel, marks, transparency background | `lens_view` |
+| The defect checks as data | `lens_scan` |
+
+Boxes are `[left, top, right, bottom)` in source pixels after EXIF orientation. Every `session` argument also takes the
+image's absolute path. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA, DDS, ICO, AVIF, HEIC, QOI and video frames (MP4, WebM, MOV)
+are read; see [docs/formats.md](docs/formats.md).
+
+### Inspection receipts
+
+For reviews and ship gates, `lens_look(detail="full")` delivers every part of the picture at native scale, and
+`lens_note(..., close=true)` returns `COMPLETE` only when every part was looked at and every high or medium finding was
+judged `real`, `false: why` or `unsure: why`. Its `handoff_markdown` (source SHA-256, coverage, findings, dismissals with
+reasons) pastes straight into a PR or a handoff. Filler notes such as "looks fine" are refused.
+
+## Command line
+
+The same engine without MCP, for scripts and CI:
+
+```sh
+vision-lens look shot.png -o out/ --find "Start"
+vision-lens measure shot.png --point 10,20 --box 40,40,200,90
+vision-lens compare before.png after.png -o diff/
+vision-lens scan shot.png --json      # exit 0 clean, 1 findings, 3 checks unreliable
+```
+
+`vision-lens scan` in CI fails a build when a screenshot gains a cut label or unreadable text. More commands (grids,
+tiles, crops, blob and ground-line measures) are in [docs/cli.md](docs/cli.md).
+
+## What the defect checks catch
+
+- **clipping**: ink that ends at a container edge, the image border or an ellipsis.
+- **overlap**: two lines drawn over each other, a label running under a badge or chip, an edge through the words,
+  clear letters that read as gibberish.
+- **contrast**: WCAG ratio at the line's weakest spot, also where the surface changes under the words.
+- **alignment**: same-size siblings 1 to 4 px out of line, one uneven gap in a repeated row or column.
+- **artifacts**: pure magenta (missing textures), texture seams, z-fighting. **blank**: flat frames, checkerboards,
+  transparent holes.
+
+On 120 held-out real screenshots and renders with 240 planted defects and their clean twins, the checks caught 83% of
+the defects with 2 false alarms on the twins; a scan takes under a second at the median. Known misses: text below about 1.5:1
+that the reader cannot see either, a cut that falls exactly between two words, letters cut so deep the reader no longer
+finds the line, two lone siblings where neither can be
+called the odd one out, and scripts the OCR model lacks (Cyrillic, Arabic, Hebrew, Hangul, Thai). Method and numbers:
+[docs/validation.md](docs/validation.md).
+
+## Settings
+
+| Variable | Effect |
+| --- | --- |
+| `VISION_LENS_DEVICE=cpu` | Read text on the CPU even when a GPU is available (Windows uses DirectML on any GPU). |
+| `VISION_LENS_IDLE_EXIT_SECONDS` | Exit after this many quiet seconds (default 600, `0` never); some clients never close finished agents' servers. The next call starts it again and open sessions continue. |
+| `VISION_LENS_STATE` | Folder for session ledgers (text only), or `off` to keep them in memory. |
+| `VISION_LENS_MODELS` | Folder holding the OCR model, for a source checkout (`vision-lens fetch-models` installs it). |
+
+## Development
+
+```sh
+git clone https://github.com/vsolano9/vision-lens && cd vision-lens
+uv venv && uv pip install --compile-bytecode -e ".[dev]"
+vision-lens fetch-models src/vision_lens/models   # the OCR model, SHA-256 pinned
+pytest -q
+```
+
+`bench/` plants defects with clean twins into a folder of your own screenshots and scores the detectors: tune on `dev`,
+score `test` once. Contributions are welcome; please open an issue first for a new detector.
+
+## License
+
+MIT. The bundled PP-OCRv6 weights are Apache-2.0 (PaddleOCR, converted by RapidOCR); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          activate-environment: true
+      - name: Install
+        run: uv pip install --compile-bytecode -e ".[dev]"
+      - name: OCR model cache
+        uses: actions/cache@v6
+        with:
+          path: src/vision_lens/models
+          key: ppocrv6-small-${{ hashFiles('src/vision_lens/fetch_models.py') }}
+      - name: OCR model
+        run: vision-lens fetch-models src/vision_lens/models
+      - name: Lint
+        run: ruff check src tests bench
+      - name: Tests
+        env:
+          VISION_LENS_DEVICE: cpu
+        run: pytest -q -p no:cacheprovider
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build with the OCR model inside
+        run: |
+          uv run --no-project --with . python -m vision_lens.fetch_models src/vision_lens/models
+          uv build --sdist && uv build --wheel   # wheel from the tree: the sdist leaves the model out
+      - name: The installed wheel answers a real MCP session
+        run: |
+          uv venv /tmp/clean && uv pip install --python /tmp/clean/bin/python dist/*.whl
+          /tmp/clean/bin/vision-lens --version
+          VISION_LENS_DEVICE=cpu /tmp/clean/bin/python tests/e2e_installed.py /tmp/clean/bin/vision-lens
+          /tmp/clean/bin/python -c "import zipfile, glob; n = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); assert sum(x.endswith('.onnx') for x in n) == 2, n"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/

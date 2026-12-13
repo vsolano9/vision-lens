@@ -1,0 +1,25 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # PyPI trusted publishing: no token stored in the repository
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build with the OCR model inside
+        run: |
+          uv run --no-project --with . python -m vision_lens.fetch_models src/vision_lens/models
+          uv build --sdist && uv build --wheel   # wheel from the tree: the sdist leaves the model out
+      - name: Tag matches the package version
+        run: test "v$(uv run --no-project --with dist/*.whl python -c 'import vision_lens; print(vision_lens.__version__)')" = "$GITHUB_REF_NAME"
+      - uses: pypa/gh-action-pypi-publish@release/v1

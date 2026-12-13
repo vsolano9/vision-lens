@@ -1,0 +1,423 @@
+"""The one-call layer: what lens_look, lens_measure, lens_compare and lens_ocr tell an agent must match the pixels, and one
+note with verdicts must turn a look into a complete receipt."""
+import asyncio
+import base64
+import io
+import sys
+
+import numpy as np
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import Implementation
+from PIL import Image, ImageDraw
+
+from vision_lens import (
+    look,  # noqa: E402
+    scan,  # noqa: E402
+    video,  # noqa: E402
+)
+from vision_lens import workbench as wb  # noqa: E402
+from vision_lens.workbench import Workbench  # noqa: E402
+
+FONT = scan._font(20)
+
+
+def menu(path, size=(900, 500), washed=False, start=(60, 60)):
+    """A dark menu with three buttons; `washed` gives the last label a contrast nobody can read."""
+    im = Image.new("RGB", size, (24, 26, 32))
+    d = ImageDraw.Draw(im)
+    for n, text in enumerate(("Start Game", "Options", "Quit to Desktop")):
+        x, y = start[0], start[1] + n * 70
+        d.rectangle([x, y, x + 259, y + 47], fill=(52, 60, 80))
+        d.text((x + 24, y + 11), text, font=FONT, fill=(84, 92, 112) if washed and n == 2 else (240, 240, 240))
+    im.save(path)
+    return str(path)
+
+
+def words(blocks):
+    return "\n".join(b["text"] for b in blocks if b["type"] == "text")
+
+
+def images(blocks):
+    return [Image.open(io.BytesIO(b["data"])) for b in blocks if b["type"] == "image"]
+
+
+def clip(path, frames=12, fps=10, size=(160, 120)):
+    """A clip whose every frame is one flat grey: frame n shows 20 + 15 n."""
+    import av
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("libx264", rate=fps)
+        stream.width, stream.height, stream.pix_fmt = *size, "yuv420p"
+        stream.options = {"crf": "4", "g": "5"}
+        for n in range(frames):
+            frame = av.VideoFrame.from_ndarray(np.full((size[1], size[0], 3), 20 + 15 * n, np.uint8), format="rgb24")
+            out.mux(stream.encode(frame))
+        out.mux(stream.encode())
+    return str(path)
+
+
+# ---------------------------------------------------------------- look
+
+def test_one_look_shows_reads_and_judges_a_screen(tmp_path):
+    b = Workbench()
+    blocks = look.look(b, [menu(tmp_path / "m.png", washed=True)], "is every label readable?")
+    text, shown = words(blocks), images(blocks)
+    assert "Options" in text and "1 to judge" in text and "contrast" in text
+    assert len(shown) == 2 and shown[0].width >= 900                                # the whole, then the finding enlarged
+    sid = next(iter(b.sessions))
+    s = b.get(sid)
+    assert s.goal == "is every label readable?"
+    cid, = b._pending_candidates(s)
+    assert f"{sid}: {cid}" in text
+    crop = next(v for v in s.views.values() if v["kind"] == "finding")
+    l, t, r, bt = crop["content_box"]
+    region = Image.open(tmp_path / "m.png").crop(crop["box"]).resize((r - l, bt - t), Image.Resampling.NEAREST)
+    assert np.array_equal(np.asarray(shown[1].crop((l, t, r, bt)).convert("RGB")), np.asarray(region))   # real pixels
+
+
+def test_clean_screen_raises_nothing_and_costs_one_picture(tmp_path):
+    blocks = look.look(Workbench(), [menu(tmp_path / "m.png")])
+    assert "none computed" in words(blocks) and len(images(blocks)) == 1
+
+
+def test_boxes_return_exact_magnified_crops(tmp_path):
+    path = menu(tmp_path / "m.png")
+    blocks = look.look(Workbench(), [path], boxes=[[60, 60, 320, 108], [60, 200, 2000, 248]])
+    assert len(images(blocks)) == 2 and "Start Game" in words(blocks) and "Options" not in words(blocks)
+    assert "[60, 200, 900, 248]" in words(blocks)                                   # overshoot clipped, not refused
+
+
+def test_a_position_in_a_picture_maps_to_the_source_as_the_reply_says(tmp_path):
+    """2026-12-11: a ruler margin of 41 px moved half of the boxes agents gave by 41 px."""
+    path, b = menu(tmp_path / "m.png"), Workbench()
+    source = np.asarray(Image.open(path))
+    blocks = look.look(b, [path], checks=[])
+    assert "v001 whole picture at 1x (source = pixel)" in words(blocks) and (np.asarray(images(blocks)[0]) == source).all()
+    blocks = look.look(b, [path], boxes=[[60, 60, 320, 108], [400, 100, 900, 500]])
+    assert "(source = (60, 60) + pixel / 2)" in words(blocks) and "(source = pixel + (400, 100))" in words(blocks)
+    near, plain = (np.asarray(i) for i in images(blocks))
+    assert (near[::2, ::2] == source[60:108, 60:320]).all() and (plain == source[100:500, 400:900]).all()
+
+
+def test_a_large_picture_says_it_is_below_native_and_full_detail_covers_it(tmp_path):
+    path = menu(tmp_path / "big.png", size=(3200, 1400))
+    b = Workbench()
+    assert "below native" in words(look.look(b, [path], detail="overview"))
+    blocks = look.look(b, [path], detail="full")
+    sid = next(iter(b.sessions))
+    assert len(b.sessions) == 1 and len(images(blocks)) == 1 + len(wb.native_parts((3200, 1400)))
+    b.note(sid, None, "Dark menu, three buttons at the top left reading Start Game, Options and Quit to Desktop.")
+    assert b.report(sid)["status"] == "COMPLETE"
+
+
+def test_several_images_keep_their_own_answers_and_one_bad_path_spoils_nothing(tmp_path):
+    one, two = menu(tmp_path / "a.png"), menu(tmp_path / "b.png", washed=True)
+    blocks = look.look(Workbench(), [one, two, str(tmp_path / "c.png")])
+    assert len(images(blocks)) == 3 and "a.png 900x500" in words(blocks) and "b.png 900x500" in words(blocks)
+    assert "FAILED" in words(blocks) and "no such file" in words(blocks)
+    with pytest.raises(ValueError, match="no such file"):
+        look.look(Workbench(), [str(tmp_path / "c.png")])
+
+
+def test_one_reply_stays_under_the_client_message_cap(tmp_path):
+    """Claude Code drops the whole server on a stdio message over 16 MB (2026-12-13: four busy starfield frames in one
+    look). Each picture is held to its share of the reply, lossy only where it must be, and one that cannot fit is named."""
+    rng = np.random.default_rng(3)
+    paths = []
+    for n in range(8):
+        px = rng.integers(0, 256, (760, 1500, 3), np.uint8)
+        if n % 2:
+            px[rng.random((760, 1500)) < 0.9] = 0  # a starfield: black with dense specks
+        Image.fromarray(px).save(tmp_path / f"f{n}.png")
+        paths.append(str(tmp_path / f"f{n}.png"))
+    blocks = look.look(Workbench(), paths, detail="overview", checks=[], text_lines=0)
+    pictures = [b for b in blocks if b["type"] == "image"]
+    sent = sum(len(base64.b64encode(b["data"])) for b in pictures) + sum(len(b["text"]) for b in blocks if b["type"] == "text")
+    assert sum(len(b["data"]) for b in pictures) <= wb.MAX_REPLY_BYTES and sent < 15_000_000
+    text = words(blocks)
+    assert len(pictures) + text.count("Not delivered") >= 8 and "JPEG" in text
+
+
+def test_a_near_miss_path_names_the_file_that_exists(tmp_path):
+    menu(tmp_path / "menu-final.png")
+    with pytest.raises(ValueError, match="menu-final.png"):
+        look.look(Workbench(), [str(tmp_path / "menu_final.png")])
+
+
+def test_found_words_give_the_button_to_click_and_a_close_view(tmp_path):
+    blocks = look.look(Workbench(), [menu(tmp_path / "m.png")], find=["start game"])
+    text, shown = words(blocks), images(blocks)
+    assert "on element [60, 60, 320, 108] centre (190, 84)" in text     # the button, exact to the pixel
+    box = [int(v) for v in text.split('FOUND "start game": [')[1].split("]")[0].split(", ")]
+    ink = np.asarray(Image.open(tmp_path / "m.png"))[60:108, 60:320].max(-1) > 110
+    ys, xs = np.nonzero(ink)
+    tight = [60 + xs.min(), 60 + ys.min(), 61 + xs.max(), 61 + ys.max()]
+    assert all(abs(a - b) <= 1 for a, b in zip(box, tight))             # the words, tight
+    assert len(shown) == 1 and "Options" not in text and "box [0, 0, 400, 168] at" in text
+
+
+def test_missing_words_name_the_closest_line(tmp_path):
+    text = words(look.look(Workbench(), [menu(tmp_path / "m.png")], find=["Option", "Optoins", "Multiplayer"]))
+    assert 'in "Options"' in text and 'NOT FOUND "Optoins"; closest: "Options"' in text
+    assert 'NOT FOUND "Multiplayer"' in text
+
+
+def test_changed_file_is_seen_again_not_answered_from_memory(tmp_path):
+    b, path = Workbench(), tmp_path / "m.png"
+    assert "none computed" in words(look.look(b, [menu(path)]))
+    assert "1 to judge" in words(look.look(b, [menu(path, washed=True)]))
+
+
+# ---------------------------------------------------------------- verdicts
+
+def test_one_note_with_verdicts_completes_the_inspection(tmp_path):
+    b = Workbench()
+    look.look(b, [menu(tmp_path / "m.png", washed=True)])
+    sid = next(iter(b.sessions))
+    cid, = b._pending_candidates(b.get(sid))
+    b.note(sid, None, "Menu with Start Game and Options clear; the third label is nearly invisible on its button.")
+    assert b.report(sid)["status"] == "INCOMPLETE"                  # seen enlarged, but nobody said what it is
+    for bad in ({"c999": "real"}, {cid: "maybe"}, {cid: "false"}):
+        with pytest.raises(ValueError):
+            b.note(sid, None, "The third label is nearly invisible on its button.", verdicts=bad)
+    b.note(sid, None, "The third label is nearly invisible on its button.", verdicts={cid: "real"})
+    report = b.report(sid)
+    assert report["status"] == "COMPLETE" and "Quit to Desktop" in report["handoff_markdown"]
+
+
+def test_the_image_path_works_as_the_session_of_notes_reports_and_closes(tmp_path):
+    b, path = Workbench(), menu(tmp_path / "m.png")
+    with pytest.raises(ValueError, match="lens_look at it first"):
+        b.note(path, None, "Menu with three buttons, every label clear.")
+    look.look(b, [path])
+    sid = next(iter(b.sessions))
+    slashes = path.replace("\\", "/")
+    assert b.note(slashes, None, "Menu with three buttons, every label clear.")["session"] == sid
+    assert b.report(slashes)["session"] == sid and b.close(slashes)["closed"] == sid and not b.sessions
+    moments = clip(tmp_path / "c.mp4")
+    look.look(b, [moments], times=[0.2, 0.8])
+    with pytest.raises(ValueError, match="2 open sessions") as told:
+        b.report(moments)
+    assert all(sid in str(told.value) for sid in b.sessions)
+
+
+def test_a_look_after_open_keeps_the_checklist(tmp_path):
+    b, path = Workbench(), menu(tmp_path / "m.png")
+    sid = b.open(path, profile="ui")["session"]
+    look.look(b, [path])
+    assert list(b.sessions) == [sid]
+    b.note(path, None, "Menu with three buttons, every label clear.")
+    assert b.report(path)["status"] == "INCOMPLETE"                 # the checklist is still unanswered
+    b.note(path, None, "Menu with three buttons, every label clear.",
+           checklist_results={item: "pass" for item in b.get(sid).checklist})
+    assert b.report(path)["status"] == "COMPLETE"
+
+
+def test_a_dismissed_finding_stays_visible_in_the_receipt(tmp_path):
+    b = Workbench()
+    look.look(b, [menu(tmp_path / "m.png", washed=True)])
+    sid = next(iter(b.sessions))
+    cid, = b._pending_candidates(b.get(sid))
+    b.note(sid, None, "Third button is drawn as disabled, its label greyed out on purpose.",
+           verdicts={cid: "false: disabled button, greyed on purpose"})
+    report = b.report(sid)
+    assert report["status"] == "COMPLETE" and "greyed on purpose" in report["handoff_markdown"]
+
+
+def test_a_verdict_needs_the_finding_to_have_been_shown(tmp_path):
+    b = Workbench()
+    sid = b.open(menu(tmp_path / "m.png", washed=True))["session"]
+    cid, = b.scan(sid)["pending_candidates"]
+    with pytest.raises(ValueError):
+        b.note(sid, None, "The third label is nearly invisible on its button.", verdicts={cid: "real"})
+
+
+def test_ledger_survives_a_restart(tmp_path):
+    state = str(tmp_path / "state")
+    first = Workbench(state)
+    look.look(first, [menu(tmp_path / "m.png", washed=True)])
+    sid = next(iter(first.sessions))
+    second = Workbench(state)                                       # the server after an idle exit
+    cid, = second._pending_candidates(second.get(sid))
+    second.note(sid, None, "The third label is nearly invisible on its button.", verdicts={cid: "real"})
+    assert second.report(sid)["status"] == "COMPLETE"
+    second.close(sid)
+    with pytest.raises(ValueError, match="unknown session"):
+        Workbench(state).report(sid)
+
+
+# ---------------------------------------------------------------- measure
+
+def test_measure_gives_exact_numbers(tmp_path):
+    im = Image.new("RGB", (400, 200), (255, 255, 255))
+    im.paste((0, 0, 0), (50, 40, 150, 80))
+    im.paste((118, 118, 118), (50, 93, 153, 133))
+    im.save(tmp_path / "m.png")
+    b = Workbench()
+    text = look.measure(b, str(tmp_path / "m.png"), [[0, 0], [60, 50]], [[40, 30, 160, 90], [50, 93, 153, 133]])
+    assert "#ffffff" in text and "#000000" in text and "contrast of the two points: 21.00:1" in text
+    assert "content [50, 40, 150, 80] = 100x40 px; margins left 10, top 10, right 10, bottom 10" in text
+    assert "vertical gap 3 px" in text and "one flat colour" in text
+    for bad in (dict(points=[[400, 0]]), dict(points=[[1.5, 2]]), dict(boxes=[[500, 0, 600, 10]]), {}):
+        with pytest.raises(ValueError):
+            look.measure(b, str(tmp_path / "m.png"), **bad)
+
+
+def test_measure_by_label_finds_buttons_gap_and_contrast(tmp_path):
+    text = look.measure(Workbench(), menu(tmp_path / "m.png", washed=True), find=["Start Game", "Quit to Desktop", "Nope"])
+    assert "on element [60, 60, 320, 108]" in text and "on element [60, 200, 320, 248]" in text
+    assert "vertical gap 92 px" in text and 'NOT FOUND "Nope"' in text
+    ratio = scan.contrast_ratio((84, 92, 112), (52, 60, 80))
+    assert f"= {ratio:.2f}:1 at its weakest spot" in text
+
+
+# ---------------------------------------------------------------- compare
+
+def test_compare_names_changed_words_and_ignores_unchanged_ones(tmp_path):
+    a = menu(tmp_path / "a.png")
+    im = Image.open(a)
+    d = ImageDraw.Draw(im)
+    d.rectangle([60, 130, 319, 177], fill=(52, 60, 80))
+    d.text((84, 141), "Settings", font=FONT, fill=(240, 240, 240))
+    im.save(tmp_path / "b.png")
+    blocks, meta = look.compare(Workbench(), a, str(tmp_path / "b.png"))
+    text = words(blocks)
+    assert 'changed: "Options" -> "Settings"' in text and "Start Game" not in text
+    assert meta["regions_total"] >= 1 and len(images(blocks)) == 2
+
+
+def test_compare_recognises_a_shift(tmp_path):
+    rng = np.random.default_rng(3)
+    tiles = np.kron(rng.integers(0, 255, (30, 40, 3), np.uint8), np.ones((10, 10, 1), np.uint8))
+    Image.fromarray(tiles[:280, :380]).save(tmp_path / "a.png")
+    Image.fromarray(tiles[12:292, 5:385]).save(tmp_path / "b.png")
+    blocks, meta = look.compare(Workbench(), str(tmp_path / "a.png"), str(tmp_path / "b.png"))
+    assert meta["shift"] == [-5, -12] and "moved by -5,-12 px" in words(blocks)
+
+
+def test_compare_of_a_longer_page_uses_the_shared_area(tmp_path):
+    a, z = menu(tmp_path / "a.png"), menu(tmp_path / "b.png", size=(900, 700))
+    blocks, meta = look.compare(Workbench(), a, z)
+    assert meta["changed_pixels"] == 0 and "shared top-left 900x500" in words(blocks) and not images(blocks)
+
+
+# ---------------------------------------------------------------- video
+
+def test_video_frames_are_the_ones_shown_at_those_seconds(tmp_path):
+    path = clip(tmp_path / "c.mp4")
+    for at, n in ((0, 0), (0.1, 1), (0.37, 3), (0.75, 7), (9, 11)):
+        img, seconds = video.frame_at(path, at)
+        assert abs(seconds - n / 10) < 1e-6 and abs(int(np.asarray(img).mean()) - (20 + 15 * n)) <= 3, (at, n)
+
+
+def test_look_at_a_video_gives_one_exact_picture_per_moment(tmp_path):
+    b, path = Workbench(), clip(tmp_path / "c.mp4")
+    blocks = look.look(b, [path], times=[0.2, 0.8])
+    shown = [v for s in b.sessions.values() for v in s.views.values() if v["kind"] == "overview"]
+    assert len(shown) == 2 and "frame at 0.2 s of 1.2 s" in words(blocks)
+    assert {s.source["video"]["frame_seconds"] for s in b.sessions.values()} == {0.2, 0.8}
+    assert words(look.look(b, [path])).count("frame at") == 4       # no times: spread over the clip
+    with pytest.raises(ValueError, match="times applies to video"):
+        look.look(b, [menu(tmp_path / "m.png")], times=[1])
+    (tmp_path / "broken.mp4").write_bytes(b"not a video")
+    with pytest.raises(ValueError, match="cannot open video"):
+        look.look(b, [str(tmp_path / "broken.mp4")])
+
+
+# ---------------------------------------------------------------- through the real server
+
+def call(client_name, body, **env):
+    async def run():
+        params = StdioServerParameters(command=sys.executable, args=["-B", "-m", "vision_lens.server"],
+                                       env={"VISION_LENS_STATE": "off", **env})
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write, client_info=Implementation(name=client_name, version="1")) as client:
+                await client.initialize()
+                return await body(client)
+    return asyncio.run(run())
+
+
+def text_of(result):
+    return "\n".join(c.text for c in result.content if c.type == "text")
+
+
+@pytest.mark.parametrize("client_name, widest", [("claude-code", 2000), ("codex-mcp-client", 2048), ("other", 1568)])
+def test_pictures_fit_the_model_behind_the_client(tmp_path, client_name, widest):
+    path = menu(tmp_path / "big.png", size=(3000, 900))
+
+    async def body(client):
+        result = await client.call_tool("lens_look", {"images": [path], "detail": "overview"})
+        assert not result.is_error, text_of(result)
+        return [Image.open(io.BytesIO(base64.b64decode(c.data))).width for c in result.content if c.type == "image"]
+    assert 0.95 * widest < max(call(client_name, body)) <= widest
+
+
+def test_look_then_one_note_over_stdio(tmp_path):
+    path = menu(tmp_path / "m.png", washed=True)
+
+    async def body(client):
+        looked = await client.call_tool("lens_look", {"images": [path], "question": "labels readable?"})
+        assert not looked.is_error, text_of(looked)
+        sid, cid = text_of(looked).rsplit("verdicts for ", 1)[1].split(",")[0].split(": ")
+        early = await client.call_tool("lens_note", {"session": sid, "observation": "Three buttons, the last label is "
+                                                     "nearly invisible.", "close": True})
+        assert early.structured_content["status"] == "INCOMPLETE" and "closed" not in early.structured_content
+        done = await client.call_tool("lens_note", {"session": sid, "observation": "The last label is nearly invisible.",
+                                                    "verdicts": {cid: "real"}, "close": True})
+        assert done.structured_content["status"] == "COMPLETE" and done.structured_content["closed"] is True
+        assert "Quit to Desktop" in done.structured_content["handoff_markdown"]
+        read = await client.call_tool("lens_ocr", {"session": path, "find": ["Options"]})
+        assert 'FOUND "Options"' in text_of(read) and "Quit to Desktop" in text_of(read)
+        measured = await client.call_tool("lens_measure", {"image": path, "points": [[0, 0]]})
+        assert "#181a20" in text_of(measured)
+        same = await client.call_tool("lens_compare", {"session": path, "other_session": path})
+        assert "IDENTICAL" in text_of(same)
+        relative = await client.call_tool("lens_look", {"images": ["m.png"]})
+        assert relative.is_error and "absolute path" in text_of(relative)
+    call("claude-code", body)
+
+
+# ---------------------------------------------------------------- native parts, judging ranges, memory at rest
+
+@pytest.mark.parametrize("size", [(1920, 1080), (3840, 2160), (1290, 9000), (6000, 800), (5000, 4000), (40, 40)])
+@pytest.mark.parametrize("consumer", list(wb.CONSUMERS))
+def test_native_parts_cover_every_pixel_within_budget(size, consumer):
+    boxes = wb.native_parts(size, consumer)
+    assert wb.union_area(boxes) == size[0] * size[1]
+    for b in boxes:
+        assert wb.choose_scale(b[2] - b[0], b[3] - b[1], 0, 0, None, consumer)[0] >= 1
+    if size == (3840, 2160) and consumer != "strict":
+        assert len(boxes) <= 4                                        # not two dozen 640 px tiles
+
+
+def test_several_findings_can_be_judged_in_one_key():
+    each = list(Workbench._each_finding({"c001": "real", "c003-c005, c009": "false: greyed on purpose"}))
+    assert [c for c, _ in each] == ["c001", "c003", "c004", "c005", "c009"] and each[1][1].startswith("false")
+    assert look.id_ranges(["c009", "c003", "c004", "c005", "c001"]) == "c001, c003-c005, c009"
+
+
+def test_model_memory_is_given_back_and_reading_still_works(tmp_path):
+    from vision_lens import server
+    from vision_lens.reader import reader
+    path = menu(tmp_path / "m.png")
+    b = Workbench()
+    look.read(b, path)
+    assert reader._runs
+    server.rest()
+    assert not reader._runs and "Options" in look.read(Workbench(), path)
+
+
+def test_rest_comes_once_per_quiet_spell_and_never_mid_call():
+    import time
+
+    from vision_lens import server
+    rests = []
+    idle = server.IdleExit(4, exit_fn=lambda code: None, rest_fn=lambda: rests.append(1), rest_after=0.3)
+    idle.begin()
+    idle.start()
+    time.sleep(1.5)
+    assert not rests                                                  # a call is running
+    idle.end()
+    time.sleep(1.5 + 1.2)
+    assert len(rests) == 1

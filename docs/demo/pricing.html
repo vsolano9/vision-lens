@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pricing (demo page with planted UI bugs)</title>
+<!-- A demo page for the README. It carries four deliberate bugs an agent usually misses in a screenshot:
+     1. the "Start free trial" label is cut by its button (fixed width, overflow hidden);
+     2. the plan notes are light grey on white (about 1.7:1 contrast);
+     3. the "Most popular" badge is drawn over the Team plan's name;
+     4. the footer line is cut short by an ellipsis. -->
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; background: #f5f6fa;
+         color: #1d2333; width: 1280px; height: 800px; overflow: hidden; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 22px 56px; background: #fff;
+           border-bottom: 1px solid #e4e7ef; }
+  .logo { font-weight: 700; font-size: 20px; letter-spacing: -0.3px; }
+  .logo span { color: #4f5bd5; }
+  nav a { margin-left: 28px; color: #4a5168; text-decoration: none; font-size: 15px; }
+  h1 { text-align: center; font-size: 40px; margin: 48px 0 10px; letter-spacing: -0.8px; }
+  .sub { text-align: center; color: #5b6275; font-size: 17px; margin-bottom: 40px; }
+  .plans { display: flex; justify-content: center; gap: 28px; align-items: flex-start; }
+  .card { width: 330px; background: #fff; border: 1px solid #e1e4ee; border-radius: 14px; padding: 28px; position: relative; }
+  .card.featured { border: 2px solid #4f5bd5; box-shadow: 0 10px 30px rgba(79, 91, 213, .15); }
+  .name { font-size: 20px; font-weight: 600; }
+  .badge { position: absolute; top: 28px; left: 64px; background: #4f5bd5; color: #fff; font-size: 13px; font-weight: 600;
+           padding: 4px 12px; border-radius: 999px; }
+  .price { font-size: 44px; font-weight: 700; margin: 14px 0 4px; letter-spacing: -1px; }
+  .price small { font-size: 16px; font-weight: 500; color: #5b6275; letter-spacing: 0; }
+  .note { color: #c3c7d1; font-size: 14px; margin-bottom: 20px; }
+  ul { list-style: none; padding: 0; margin: 0 0 24px; }
+  li { font-size: 15px; padding: 7px 0; border-bottom: 1px solid #f0f1f5; color: #343a4d; }
+  li::before { content: "\2713"; color: #2fa36b; font-weight: 700; margin-right: 10px; }
+  .btn { display: block; height: 46px; line-height: 46px; border-radius: 10px; text-align: center; font-weight: 600;
+         font-size: 16px; text-decoration: none; }
+  .btn.ghost { border: 1px solid #c9cde0; color: #1d2333; }
+  .btn.primary { background: #4f5bd5; color: #fff; width: 116px; white-space: nowrap; overflow: hidden; margin: 0 auto;
+                 text-indent: 18px; text-align: left; }
+  footer { position: absolute; bottom: 26px; left: 0; right: 0; display: flex; justify-content: center; }
+  .fine { width: 560px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; color: #5b6275; text-align: left; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Relay<span>desk</span></div>
+  <nav><a href="#">Product</a><a href="#">Customers</a><a href="#">Pricing</a><a href="#">Docs</a><a href="#">Sign in</a></nav>
+</header>
+<h1>Simple pricing for every team</h1>
+<p class="sub">Start free. Upgrade when your inbox gets busy.</p>
+<section class="plans">
+  <div class="card">
+    <div class="name">Starter</div>
+    <div class="price">$0<small> / month</small></div>
+    <p class="note">For side projects and trials</p>
+    <ul><li>1 shared inbox</li><li>Email support</li><li>7-day history</li></ul>
+    <a class="btn ghost" href="#">Get started</a>
+  </div>
+  <div class="card featured">
+    <div class="name">Team plan</div>
+    <div class="badge">Most popular</div>
+    <div class="price">$24<small> / seat / month</small></div>
+    <p class="note">Billed yearly, cancel any time</p>
+    <ul><li>Unlimited inboxes</li><li>Automations and rules</li><li>Slack and Teams alerts</li></ul>
+    <a class="btn primary" href="#">Start free trial</a>
+  </div>
+  <div class="card">
+    <div class="name">Enterprise</div>
+    <div class="price">Custom</div>
+    <p class="note">For regulated industries</p>
+    <ul><li>SSO and SCIM</li><li>Audit log export</li><li>99.99% uptime SLA</li></ul>
+    <a class="btn ghost" href="#">Talk to sales</a>
+  </div>
+</section>
+<footer><p class="fine">Prices in USD, taxes excluded. Annual plans are billed upfront and renew automatically unless cancelled before the renewal date.</p></footer>
+</body>
+</html>
