@@ -37,6 +37,87 @@ def test_idle_exit_waits_for_quiet_and_never_fires_mid_call():
     assert exits == []                # due() only reports; the watcher thread exits
 
 
+SHA_A, SHA_B = "a" * 40, "b" * 40
+
+
+def fake_git(root, head, loose=None, packed=None):
+    git = root / ".git"; git.mkdir(parents=True, exist_ok=True)
+    (git / "HEAD").write_text(head + "\n")
+    if loose is not None:
+        (git / "refs" / "heads").mkdir(parents=True, exist_ok=True)
+        (git / "refs" / "heads" / "main").write_text(loose + "\n")
+    if packed is not None:
+        (git / "packed-refs").write_text(f"# pack-refs with: peeled\n{packed} refs/heads/main\n")
+
+
+def test_current_commit_reads_branch_packed_detached_and_missing(tmp_path):
+    assert server.current_commit(tmp_path / "none") is None                 # no .git: the feature is off
+    fake_git(tmp_path / "branch", "ref: refs/heads/main", loose=SHA_A)
+    assert server.current_commit(tmp_path / "branch") == SHA_A
+    fake_git(tmp_path / "packed", "ref: refs/heads/main", packed=SHA_B)
+    assert server.current_commit(tmp_path / "packed") == SHA_B
+    fake_git(tmp_path / "detached", SHA_A)
+    assert server.current_commit(tmp_path / "detached") == SHA_A
+    fake_git(tmp_path / "half", "ref: refs/heads/main", loose="")           # ref file mid-write: unknown
+    assert server.current_commit(tmp_path / "half") is None
+
+
+def commit_watcher(tmp_path, exits, grace=5):
+    fake_git(tmp_path, "ref: refs/heads/main", loose=SHA_A)
+    clock = Clock()
+    idle = server.IdleExit(600, exit_fn=exits.append, clock=clock, grace=grace, commit_every=3,
+                           commit_fn=lambda: server.current_commit(tmp_path))
+    return clock, idle
+
+
+def commit(tmp_path, sha):
+    fake_git(tmp_path, "ref: refs/heads/main", loose=sha)
+
+
+def test_new_commit_exits_only_once_quiet_for_the_grace_period(tmp_path):
+    exits = []
+    clock, idle = commit_watcher(tmp_path, exits)
+    clock.now += 10
+    assert idle.tick(False) is False and exits == []                        # unchanged commit: never exits
+    commit(tmp_path, SHA_B)
+    idle.begin()
+    clock.now += 100
+    idle.tick(False)
+    assert exits == []                                                      # never mid-call
+    idle.end()
+    clock.now += 4
+    idle.tick(False)
+    assert exits == []                                                      # reply may still be in flight
+    clock.now += 3                                                          # next commit check, now past the grace
+    assert idle.tick(False) is None and exits == [0]
+
+
+def test_unreadable_ref_on_one_tick_does_not_exit(tmp_path):
+    exits = []
+    clock, idle = commit_watcher(tmp_path, exits)
+    (tmp_path / ".git" / "refs" / "heads" / "main").write_text("")          # mid-commit write
+    clock.now += 10
+    idle.tick(False)
+    assert exits == []
+    commit(tmp_path, SHA_A)
+    clock.now += 10
+    idle.tick(False)
+    assert exits == []                                                      # back to the start commit: no exit
+    commit(tmp_path, SHA_B)
+    clock.now += 10
+    idle.tick(False)
+    assert exits == [0]
+
+
+def test_no_git_means_no_commit_exit(tmp_path):
+    exits = []
+    idle = server.IdleExit(600, exit_fn=exits.append, clock=(clock := Clock()),
+                           commit_fn=lambda: server.current_commit(tmp_path))
+    clock.now += 100
+    idle.tick(False)
+    assert exits == []
+
+
 def test_idle_exit_setting():
     assert server.idle_exit_seconds({}) == server.IDLE_EXIT_DEFAULT
     assert server.idle_exit_seconds({server.IDLE_EXIT_ENV: "2.5"}) == 2.5

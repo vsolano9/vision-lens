@@ -101,27 +101,31 @@ tiles, crops, blob and ground-line measures) are in [docs/cli.md](docs/cli.md).
 
 ## What the defect checks catch
 
-- **clipping**: ink that ends at a container edge, the image border or an ellipsis.
-- **overlap**: two lines drawn over each other, a label running under a badge or chip, an edge through the words,
-  clear letters that read as gibberish.
+- **clipping**: ink that ends at a container edge, the image border or an ellipsis; lines of one block that end on one
+  right edge. Outlined text (game fonts) shows a cut itself: letter fill that meets what lies beyond with no outline,
+  or letters whose lower part an element drawn over them hides.
+- **overlap**: two lines drawn over each other or touching, a line hidden a few rows lower under another, a label
+  running under a badge or chip, an edge through the words or one the letters are drawn over, a label wider than its
+  button, a value drawn across its field's border, clear letters that read as gibberish.
 - **contrast**: WCAG ratio at the line's weakest spot, also where the surface changes under the words.
-- **alignment**: same-size siblings 1 to 4 px out of line, one uneven gap in a repeated row or column.
+- **alignment**: same-size siblings 1 to 4 px out of line, one uneven gap in a repeated row or column, a paragraph
+  whose lines break early (text wrapped at one width and again at a narrower one).
 - **artifacts**: pure magenta (missing textures), texture seams, z-fighting. **blank**: flat frames, checkerboards,
   transparent holes.
 
 On 120 held-out real screenshots and renders with 240 planted defects and their clean twins, the checks caught 83% of
-the defects with 2 false alarms on the twins; a scan takes under a second at the median. Known misses: text below about 1.5:1
-that the reader cannot see either, a cut that falls exactly between two words, letters cut so deep the reader no longer
-finds the line, two lone siblings where neither can be
-called the odd one out, and scripts the OCR model lacks (Cyrillic, Arabic, Hebrew, Hangul, Thai). Method and numbers:
-[docs/validation.md](docs/validation.md).
+the defects with 2 false alarms on the twins; a scan takes under a second at the median. Known misses: text below about
+1.5:1 that the reader cannot see either, a cut that falls exactly between two words, letters cut so deep the reader no
+longer finds the line, two lone siblings where neither can be called the odd one out, game UI elements layered over each
+other with no cut text edge (a bar under a window, text wholly under a popup), and scripts the OCR model lacks
+(Cyrillic, Arabic, Hebrew, Hangul, Thai). Method and numbers: [docs/validation.md](docs/validation.md).
 
 ## Settings
 
 | Variable | Effect |
 | --- | --- |
 | `VISION_LENS_DEVICE=cpu` | Read text on the CPU even when a GPU is available (Windows uses DirectML on any GPU). |
-| `VISION_LENS_IDLE_EXIT_SECONDS` | Exit after this many quiet seconds (default 600, `0` never); some clients never close finished agents' servers. The next call starts it again and open sessions continue. |
+| `VISION_LENS_IDLE_EXIT_SECONDS` | Exit after this many quiet seconds (default 600, `0` never); some clients never close finished agents' servers. The next call starts it again and open sessions continue. A source checkout also exits 5 quiet seconds after a new commit lands, so a session that keeps calling runs the new code. |
 | `VISION_LENS_STATE` | Folder for session ledgers (text only), or `off` to keep them in memory. |
 | `VISION_LENS_MODELS` | Folder holding the OCR model, for a source checkout (`vision-lens fetch-models` installs it). |
 

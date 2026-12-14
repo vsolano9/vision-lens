@@ -8,24 +8,65 @@ and score the engine, so you can rerun them on your own folder of screenshots. "
 ## Defect checks, held-out split
 
 `bench/detectors.py` on 120 real captures and renders plus 240 planted defects, each with a clean twin. Fonts, words,
-images and seeds differ from the dev split that thresholds were tuned on. The engine was scored on this split five
+images and seeds differ from the dev split that thresholds were tuned on. The engine was scored on this split six
 times, each after changes tuned on dev only (local contrast windows, 1 px rim allowance, the second-baseline rule;
-then the covered-text rule and unsoftened cuts at container edges; last, the same covered-text rule for text read
-as two lines).
+then the covered-text rule and unsoftened cuts at container edges; the same covered-text rule for text read as two
+lines; last, 0.2.0's game UI checks). One alarm of 0.2.0's work in progress, two lines called touching across a light
+panel, was diagnosed on a clean twin of this split, so its twin-alarm rate is no longer blind for that kind.
 
-| | Before | Now |
-| --- | ---: | ---: |
-| Recall on planted defects | 0.492 | 0.833 |
-| Alarms on clean twins | 0.013 | 0.008 |
-| High/medium candidates on untouched images | 556 | 313 |
-| Untouched images with any candidate | 86 | 48 |
-| Scan seconds, median / p90 | 1.72 / 3.47 | 0.82 / 2.43 |
+| | Before | 0.1.1 | 0.2.0 |
+| --- | ---: | ---: | ---: |
+| Recall on planted defects | 0.492 | 0.833 | 0.833 |
+| Alarms on clean twins | 0.013 | 0.008 | 0.008 |
+| High/medium candidates on untouched images | 556 | 313 | 308 |
+| Untouched images with any candidate | 86 | 48 | 47 |
+| Scan seconds, median / p90 | 1.72 / 3.47 | 0.67 / 2.00 | 0.68 / 1.84 |
 
-One loss: contrast on a panel went from 24 to 22 of 24. Both misses are text the reader does not find, below about
-1.5:1. Candidates on untouched images are not all false: many are real low-contrast text, and cuts at a container edge are
-no longer softened when the reader still reads the words, because that confidence moved with the cut's depth and the
-inference device. On the dev split, text inference on the CPU (Linux, macOS, `VISION_LENS_DEVICE=cpu`) scored within
-0.01 of DirectML on recall and within 4% on candidates.
+0.1.1 and 0.2.0 were timed alternately on the same untouched images, reader included; both give the same result on every
+planted defect and twin. Against Before, one loss: contrast on a panel went from 24 to 22 of 24. Both misses are text
+the reader does not find, below about 1.5:1. Candidates on untouched images are not all false: many are real
+low-contrast text, and cuts at a container edge are no longer softened when the reader still reads the words, because
+that confidence moved with the cut's depth and the inference device. On the dev split, text inference on the CPU (Linux,
+macOS, `VISION_LENS_DEVICE=cpu`) scored within 0.01 of DirectML on recall and within 4% on candidates.
+
+## Game UI text, 0.2.0
+
+Agents reviewing an online game's UI windows with the lens (outlined pixel fonts on textured panels; private captures)
+missed obvious text defects. Among them were descenders cut by a frame, a label wider than its button, a value drawn
+across its field's border, a title half hidden under a window, and help text wrapped twice. What changed:
+
+- **The surface.** A line's background came from the two commonest tones of its middle band. In outlined fonts those
+  are the letters' own fill and outline. Each line now gets an outlined-letter model (fill, outline and the surface
+  around them), which contrast, edges and the checks below use.
+- **clipping.**
+  - Outlined letters show a clip themselves: their fill meets what lies beyond with no outline (`bare_fill`). Each
+    cut side is named, down to one cut descender.
+  - An element drawn over a title runs straight through the letters and the gaps between them (`hidden_feet`).
+  - A line with no margin at a container edge is `flush`. Several lines of one block that end on one right edge are
+    `block_cut`. A block on its container's left edge is `block_flush`, never called cut.
+  - A label placed like its neighbours along a row (a hotbar's keys) is the row's layout.
+- **overlap.**
+  - A line hidden 2 to 4 px lower under another (outlined text); text drawn over an element edge or a frame row; a
+    label wider than its button (`too_wide`); a value drawn across its field's border (`over_border`).
+  - Figures with icons between them are no garbled words.
+  - Leading is measured without runs of ink longer than 1.5 line heights. A panel in the letters' tone under part of
+    a heading no longer makes the heading touch the panel's text.
+- **alignment.** A paragraph wrapped at one width and again at a narrower one breaks its lines early (`early_break`).
+  An alignment-only scan now reads the text.
+- **Speed.** The outlined-letter model's passes were folded with no finding changed on the private captures. A scan
+  takes as long as 0.1.1's (table above).
+- **Server.** A source checkout exits once no call has run for 5 s after a new commit lands. The client starts the
+  next server on the new code, and open sessions continue.
+
+Evidence:
+
+- 103 crops of the private captures, with the reader's lines, are regression tests in the internal copy: 95 verdict
+  cases, 43 caught and 52 quiet.
+- `tests/test_scan.py` here carries synthetic twins: aliased Pillow text in a 1 px outline, each defect with its clean
+  twin. They pass with the text model on DirectML and on the CPU.
+- A last review of 16 captures with COMPLETE receipts judged 86 high and medium findings: 84 real, 2 false.
+  - Two headers side by side at two heights were called lines drawn over each other. Fixed.
+  - Plain digits sitting on their field's bottom border were called cut. Listed under Known misses.
 
 ## A full inspection through stdio
 
@@ -197,4 +238,14 @@ GPU; the models are released after 60 s without a call. On the CPU path about 24
 Assets: a turned, mirrored, half covered or recoloured copy, a copy that hardly differs from what is behind it, one shown
 at half brightness or darker (20 of 34 found), a thin one on a busy background, one below 12 px. Defects: text below about 1.5:1 contrast that the reader cannot see either, a line cut to less than half its height, a cut
 exactly between two words, a flat hole inside flat UI. Cyrillic, Arabic, Hebrew, Hangul and Thai text is not read.
+
+Game UI:
+- Elements layered over each other without a cut text edge (a bar half under a window, a timer on a frame).
+- Text wholly under a popup.
+- A box's last line cut to its letter tops, which is never read.
+- A label drawn over its own radio circle.
+- A translucent tooltip showing what lies behind it.
+- Plain digits on their field's bottom border, which read as cut there.
+- With text inference on the CPU, the outlined-letter model can refuse a 60-64 px heading on a busy scene when the
+  reader's box hugs its letters.
 

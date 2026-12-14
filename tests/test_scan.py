@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from vision_lens import scan  # noqa: E402
 from vision_lens import workbench as wb  # noqa: E402
@@ -169,6 +169,135 @@ def test_overlap_is_not_seen_in_slanted_digits_beside_small_letters():
     assert not blocking(found(im, ["overlap"]))
 
 
+def test_overlap_heading_over_a_panel_in_its_colour_does_not_touch_the_panel_text():
+    """2026-12-14: a panel in a large heading's colour starts right under it on a busy scene. The heading's box reaches
+    into the panel, whose solid rows outweighed the letters, so the heading's rows ran down to the panel's first line
+    and the two lines were called touching or drawn over each other."""
+    rng = np.random.default_rng(3)
+    scene = Image.fromarray(rng.integers(40, 120, (220, 640, 3), dtype=np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    # 56 px: the CPU reader's box hugs a 60-64 px heading so tightly that the outlined-letter model takes its strokes
+    # for an outline round the scene in its counters and refuses the line (docs/validation.md, known misses).
+    for size, below in ((56, 8), (56, 4), (56, 6)):
+        im = scene.copy()
+        d = ImageDraw.Draw(im)
+        d.text((60, 30), "Thornmother", font=scan._font(size), fill=(236, 214, 150))
+        top = d.textbbox((60, 30), "Thornmother", font=scan._font(size))[3]
+        d.rectangle([40, top, 600, top + 80], fill=(236, 214, 150))
+        d.text((60, top + below), "Phase 3: the moth returns", font=FONT, fill=(40, 30, 20))
+        assert not blocking(found(im, ["overlap"])), (size, below)
+        heading = [ln for ln in scan.Ctx(im, [0, 0, *im.size], scan.read_lines(im, [0, 0, *im.size])).lines
+                   if ln.text == "Thornmother"]
+        assert heading and heading[0].tight[3] <= top + 1, (size, below, heading and heading[0].tight)
+
+
+def test_overlap_heading_on_a_narrower_light_panel_does_not_touch_the_panel_text():
+    """A light panel that starts under a heading but spans a third of it (a tooltip over a title) fills only part of
+    each row the heading's box reaches into, so no row is inked end to end; its long runs of ink still outweighed the
+    letters and ran the rows the heading's letters fill down to the panel's text."""
+    rng = np.random.default_rng(5)
+    scene = Image.fromarray(rng.integers(8, 30, (220, 760, 3), dtype=np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    for size, gap in ((56, 0), (56, 1), (64, 0), (64, 1)):
+        im = scene.copy()
+        d = ImageDraw.Draw(im)
+        bottom = d.textbbox((40, 30), "TheHollowVale", font=scan._font(size))[3]
+        d.text((40, 30), "TheHollowVale", font=scan._font(size), fill=(242, 236, 222), stroke_width=1,
+               stroke_fill=(242, 236, 222))
+        d.rectangle([50, bottom + gap, 200, bottom + 70], fill=(228, 231, 240))
+        d.text((70, bottom + gap + 16), "Hold F to mount", font=FONT, fill=(50, 52, 60))
+        d.text((208, bottom + gap + 20), "ASSET KITS  DEV TOOLS", font=FONT, fill=(214, 180, 110))
+        assert not blocking(found(im, ["overlap"])), (size, gap)
+        heading = [ln for ln in scan.Ctx(im, [0, 0, *im.size], scan.read_lines(im, [0, 0, *im.size])).lines
+                   if ln.text.startswith("TheHollow")]
+        assert heading and heading[0].letter_body[1] <= bottom + 1, (size, gap, heading and heading[0].letter_body)
+
+
+# ---------------------------------------------------------------- outlined game text, synthetic
+# A light fill inside a 1 px dark outline, drawn without antialiasing as pixel fonts are. Each defect has its clean twin.
+
+def outlined(d, xy, text, size=14):
+    d.fontmode = "1"
+    d.text(xy, text, font=scan._font(size), fill=(250, 246, 230), stroke_width=1, stroke_fill=(0, 0, 0))
+    return d.textbbox(xy, text, font=scan._font(size), stroke_width=1)
+
+
+def kinds(cands, check):
+    return {(c.get("evidence") or {}).get("kind") for c in blocking(cands, check)}
+
+
+def test_clipping_outlined_letters_cut_by_a_flat_surface():
+    """A clip leaves no edge of its own on outlined letters: their fill meets what lies beyond with no outline."""
+    def make(cut):
+        im = Image.new("RGB", (360, 90), (122, 96, 60))
+        d = ImageDraw.Draw(im)
+        b = outlined(d, (30, 30), "Strengthen the sword")[3]
+        if cut:
+            d.rectangle([0, b - 4, im.width, im.height], fill=(46, 70, 104))
+        return im
+    assert "bare_fill" in kinds(found(make(True), ["clipping"]), "clipping")
+    assert not blocking(found(make(False), ["clipping"]))
+
+
+def test_clipping_outlined_title_with_its_feet_under_an_element_edge():
+    """A window drawn over a title's lower half: its top edge, as dark as the letters' outline, runs through the letters
+    and their gaps, so their fill meets an outline-dark row and the bare-fill test cannot see the cut. Letters that only
+    stand on such an edge keep their feet."""
+    def make(edge):
+        im = Image.new("RGB", (460, 90), (122, 96, 60))
+        d = ImageDraw.Draw(im)
+        _, t, _, b = outlined(d, (30, 30), "The Legend of Grey Peaks", size=16)
+        if edge is not None:
+            y = {"through": b - (b - t) // 2, "under": b + 1}[edge]
+            d.rectangle([0, y, im.width, im.height], fill=(58, 52, 46))
+            d.line([0, y, im.width, y], fill=(8, 8, 8))
+        return im
+    assert "hidden_feet" in kinds(found(make("through"), ["clipping"]), "clipping")
+    assert not blocking(found(make("under"), ["clipping"]))
+    assert not blocking(found(make(None), ["clipping"]))
+
+
+def test_clipping_outlined_block_on_its_containers_left_edge_has_no_margin():
+    """Left-aligned lines start on one edge by design; a block that starts on its container's edge lacks a margin."""
+    def make(flush):
+        im = Image.new("RGB", (420, 140), (40, 44, 52))
+        d = ImageDraw.Draw(im)
+        d.rectangle([40, 20, 300, 120], fill=(90, 80, 70), outline=(200, 180, 120))
+        layer = Image.new("RGB", (600, 140), (90, 80, 70))
+        for i, word in enumerate(["Skills", "Rewards", "Honor"]):
+            outlined(ImageDraw.Draw(layer), (36 if flush else 50, 32 + i * 26), word)
+        im.paste(layer.crop((41, 21, 300, 120)), (41, 21))
+        return im
+    assert "block_flush" in kinds(found(make(True), ["clipping"]), "clipping")
+    assert not blocking(found(make(False), ["clipping"]))
+
+
+def test_overlap_outlined_label_wider_than_its_button():
+    """A label wider than its button runs under the button's rounded ends, past the straight part of its border."""
+    def make(over):
+        im = Image.new("RGB", (360, 80), (135, 128, 118))
+        d = ImageDraw.Draw(im)
+        l, t, r, b = d.textbbox((0, 0), "Strengthen Armor", font=scan._font(14), stroke_width=1)
+        rad = (b - t + 5) // 2
+        d.rounded_rectangle([100 + over - rad, 27, 100 + r - l - over + rad, 32 + b - t], radius=rad,
+                            fill=(150, 150, 150), outline=(220, 190, 80))
+        outlined(d, (100 - l, 30 - t), "Strengthen Armor")
+        return im
+    assert "too_wide" in kinds(found(make(10), ["overlap"]), "overlap")
+    assert not blocking(found(make(-8), ["overlap"]))
+
+
+def test_overlap_outlined_value_drawn_across_its_fields_border():
+    """A value too wide for its field: its first figure stands on the field's left border, which shows between the
+    strokes and runs on above and below them."""
+    def make(x):
+        im = Image.new("RGB", (300, 80), (40, 44, 52))
+        d = ImageDraw.Draw(im)
+        d.rectangle([120, 22, 200, 54], fill=(52, 44, 36), outline=(150, 130, 90))
+        outlined(d, (x, 29), "150", size=16)
+        return im
+    assert kinds(found(make(116), ["overlap"]), "overlap") & {"over_edge", "over_border"}
+    assert not blocking(found(make(126), ["overlap"]))
+
+
 # ---------------------------------------------------------------- D3 contrast
 
 def test_contrast_large_text_uses_the_large_threshold():
@@ -226,6 +355,41 @@ def test_alignment_row_of_cards_with_one_top_edge_off():
         return im
     assert hits(found(make(True), ["alignment"]), "alignment", [120, 43, 200, 113])
     assert not blocking(found(make(False), ["alignment"]))
+
+
+HELP = ("When you strengthen an item, its level rises by one and its attributes improve. If the attempt fails, the item "
+        "may lose a level or even break, so keep a clover in your bag to protect it. Clovers are sold by the merchant in "
+        "the square and can also be won in events.")
+
+
+def wrapped(text, width, font):
+    lines = [""]
+    for word in text.split():
+        trial = f"{lines[-1]} {word}".strip()
+        if font.getlength(trial) <= width or not lines[-1]:
+            lines[-1] = trial
+        else:
+            lines.append(word)
+    return lines
+
+
+def test_alignment_paragraph_wrapped_twice_breaks_its_lines_early():
+    """Help text hard-wrapped at one width and wrapped again at a narrower one leaves stubs: a line stops mid-sentence
+    though the next word would fit. Wrapped once, each line stops where the next word would not fit. An alignment-only
+    scan reads the text too (2026-12-14: it read none, so it never saw a paragraph)."""
+    font = scan._font(16)
+
+    def make(lines):
+        im = Image.new("RGB", (560, 40 + 21 * len(lines)), (236, 232, 220))
+        d = ImageDraw.Draw(im)
+        for i, line in enumerate(lines):
+            d.text((20, 16 + i * 21), line, font=font, fill=(30, 28, 24))
+        return im
+    twice = [part for line in wrapped(HELP, 640, font) for part in wrapped(line, 500, font)]
+    early = [c for c in blocking(found(make(twice), ["alignment"]), "alignment")
+             if (c.get("evidence") or {}).get("kind") == "early_break"]
+    assert early and len(early[0]["evidence"]["stubs"]) == 2, early
+    assert not blocking(found(make(wrapped(HELP, 500, font)), ["alignment"]))
 
 
 # ---------------------------------------------------------------- D5 artifacts

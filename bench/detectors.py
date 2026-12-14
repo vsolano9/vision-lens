@@ -21,11 +21,19 @@ HERE = Path(__file__).resolve().parent
 
 
 def load_engine(src=None):
-    """scan(image) -> candidates, through the engine's own full path (text boxes included)."""
+    """scan(image) -> candidates, through the engine's own full path (text boxes included). An engine that skips a
+    check (no text model where it was copied to, say) would score every defect of that check as missed: it stops the
+    run instead."""
     if src:
         sys.path.insert(0, str(src))
     from vision_lens import scan
-    return lambda im: scan.scan_image(im)["candidates"]
+
+    def run(im):
+        result = scan.scan_image(im)
+        if result["skipped_checks"]:
+            sys.exit(f"{scan.__file__} skipped checks: {result['skipped_checks']}")
+        return result["candidates"]
+    return run
 
 
 def touches(a, b):

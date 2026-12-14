@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 CHECKS = ("clipping", "overlap", "contrast", "alignment", "artifacts", "blank", "triage")
 TEXT_CHECKS = ("clipping", "overlap", "contrast")
+READS_TEXT = (*TEXT_CHECKS, "alignment", "triage")    # checks that need the text lines: alignment for paragraphs
 SEVERITIES = ("high", "medium", "low")
 MAX_CANDIDATES = 64           # per scan, highest score first; the rest are counted, not listed
 MAX_SCAN_PIXELS = 20_000_000  # the largest image the workbench opens
@@ -65,6 +66,88 @@ def _union(a, b):
     return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
 
 
+def _cheb(d):
+    """np.abs(d).max(-1), the largest difference over the channels. Taken channel by channel: numpy reduces a short last
+    axis many times slower."""
+    if d.ndim < 2:
+        return np.abs(d).max(-1)
+    out = np.abs(d[..., 0])
+    for i in range(1, d.shape[-1]):
+        np.maximum(out, np.abs(d[..., i]), out=out)
+    return out
+
+
+def _mixes(x, a, b, lo=0.05):
+    """Pixels (or one colour) that mix colours a and b, as anti-aliasing does. With several b (rows), one answer per
+    row: give x an axis for them."""
+    d = b - a
+    p = ((x - a) * d).sum(-1) / np.maximum(1.0, (d * d).sum(-1))
+    return (p > lo) & (p < 1 - lo) & (_cheb(x - (a + p[..., None] * d)) <= 24)
+
+
+def _shifted(a, dy, dx, fill=0):
+    """`a` moved so that each pixel holds its neighbour at (dy, dx); past the border: `fill`."""
+    H, W = a.shape[:2]
+    out = np.full_like(a, fill)
+    out[max(0, -dy):H - max(0, dy), max(0, -dx):W - max(0, dx)] = \
+        a[max(0, dy):H - max(0, -dy), max(0, dx):W - max(0, -dx)]
+    return out
+
+
+RIM_SIDES = ((1, 0), (-1, 0), (0, 1), (0, -1))     # the rim above, below, left and right of a component
+
+
+def _tones(px, most, keep):
+    """Up to `keep` distinct tones (medians of 5-bit colour codes, commonest first, at least 24 apart) among the `most`
+    commonest codes of `px` (..., 3, uint8)."""
+    flat = px.reshape(-1, 3)
+    q = (flat >> 3).astype(np.int32)
+    codes, inverse, counts = np.unique(q[:, 0] << 10 | q[:, 1] << 5 | q[:, 2], return_inverse=True, return_counts=True)
+    order = counts.argsort()[::-1][:most]
+    top, n = codes[order], counts[order]
+    rank = np.full(len(codes), -1)
+    rank[order] = np.arange(len(order))
+    r = rank[inverse.ravel()]
+    sel = r >= 0
+    # Within one code each channel spans 8 levels: its median is read off a count of the low 3 bits.
+    at, low = (r[sel] * 3)[:, None] + np.arange(3), flat[sel] & 7
+    cum = np.bincount((at * 8 + low).ravel(), minlength=24 * len(top)).reshape(-1, 3, 8).cumsum(-1)
+    mid = ((cum <= ((n - 1) // 2)[:, None, None]).sum(-1) + (cum <= (n // 2)[:, None, None]).sum(-1)) / 2
+    med = 8 * (top[:, None] >> np.array([10, 5, 0]) & 31) + mid
+    apart = (_cheb(med[:, None] - med[None]) > 24).tolist()
+    chosen = []
+    for i in range(len(med)):
+        if all(apart[i][j] for j in chosen):
+            chosen.append(i)
+            if len(chosen) == keep:
+                break
+    return [med[i] for i in chosen]
+
+
+def _rim(comp, n, edge, skip=None, sides=False):
+    """(rim pixels, rim pixels on `edge`) of each labelled component: the 4-neighbours outside it, not in `skip`.
+    With `sides`, one row per side of RIM_SIDES instead of their sums; `edge` may then hold one mask per side."""
+    tot, hit = np.zeros((4, n)), np.zeros((4, n))
+    for i, (dy, dx) in enumerate(RIM_SIDES):
+        k, e = _shifted(comp, dy, dx), edge[i] if edge.ndim == 3 else edge
+        sel = (comp == 0) & (k > 0) if skip is None else (comp == 0) & (k > 0) & ~skip
+        tot[i] = np.bincount(k[sel], minlength=n)
+        hit[i] = np.bincount(k[sel], weights=e[sel], minlength=n)
+    return (tot, hit) if sides else (tot.sum(0), hit.sum(0))
+
+
+def _two_tone(px, fill, outline, near=24):
+    """Pixels of outlined letters: their fill, their outline and the blends where the two meet. A blend counts only
+    beside both tones: from light to dark, half a busy scene lies on the line between them."""
+    a, b = _cheb(px - fill) <= near, _cheb(px - outline) <= near
+    k = np.ones((3, 3), np.uint8)
+    beside = (cv2.dilate(a.astype(np.uint8), k) > 0) & (cv2.dilate(b.astype(np.uint8), k) > 0)
+    out = a | b
+    test = beside & ~out
+    out[test] = _mixes(px[test], fill, outline)
+    return out
+
+
 class Line:
     """One line of real text in region pixels: its ink, its background and the container edges that bound it.
 
@@ -84,11 +167,26 @@ class Line:
         if not self.ok:
             return
         self.bg, self.noise = bg
+        self.fill = self.outline = self.rows = self.letter_fill = None
+        letters = self._letters(ctx.rgb[t:b, l:r], self.bg, self.noise)
+        if letters:
+            self.fill, self.outline, self.bg, self.noise, glyph, self.letter_fill, rows = letters
+            self.rows = None if rows is None else [t + rows[0], t + rows[1]]
         pad = max(6, h // 2)
         wl, wt, wr, wb = max(0, l - pad), max(0, t - pad), min(ctx.w, r + pad), min(ctx.h, b + pad)
-        far = np.abs(ctx.rgb[wt:wb, wl:wr].astype(np.int16) - self.bg.astype(np.int16)).max(-1)
+        surface = self.bg[None].astype(np.int16)
+        if self.outline is not None:
+            # A glossy button or a bar shades from top to bottom: each row is judged by its own surface between the
+            # letters; rows above and below the box by the nearest row's.
+            span = np.nonzero(glyph.any(0))[0]
+            sub = ctx.rgb[t:b, l + span[0]:l + span[-1] + 1]
+            free = cv2.dilate(glyph[:, span[0]:span[-1] + 1].astype(np.uint8), np.ones((3, 3), np.uint8)) == 0
+            surface = np.array([np.median(sub[y][free[y]], axis=0) if free[y].sum() >= 4 else self.bg
+                                for y in range(h)]).astype(np.int16)[np.clip(np.arange(wt, wb) - t, 0, h - 1)]
+        far = _cheb(ctx.rgb[wt:wb, wl:wr].astype(np.int16) - surface[:, None])
         if self.noise <= 6 and abs(angle) < 4:
-            self._find_edges(far > max(EDGE_STEP, 5 * self.noise), wl, wt)
+            self._find_edges(far > max(EDGE_STEP, 5 * self.noise),
+                             None if self.outline is None else ctx.rgb[wt:wb, wl:wr].astype(np.int16), wl, wt)
             self._drop_crossed(ctx.rgb[wt:wb, wl:wr].astype(np.float32), wl, wt)
         self.inner = [max(l, self.edges.get("left", l)), max(t, self.edges.get("top", t)),
                       min(r, self.edges.get("right", r)), min(b, self.edges.get("bottom", b))]
@@ -98,8 +196,12 @@ class Line:
             return
         far = np.clip(far[t - wt:b - wt, l - wl:r - wl], 0, 255).astype(np.uint8)
         self.paper = float((far <= 24).mean())     # share of the box that is background; key caps in a row mix tones
-        level = cv2.threshold(far, 0, 255, cv2.THRESH_OTSU)[0]
-        self.ink = self._own(far > max(level, 3))
+        if self.outline is None:
+            self.ink = self._own(far > max(cv2.threshold(far, 0, 255, cv2.THRESH_OTSU)[0], 3))
+        else:       # outlined letters are their two tones next to this line's glyphs; a busy scene behind them is not
+            box_l, box_t = self.box[:2]
+            near = cv2.dilate(glyph[t - box_t:b - box_t, l - box_l:r - box_l].astype(np.uint8), np.ones((3, 3), np.uint8))
+            self.ink = self._own(_two_tone(ctx.rgb[t:b, l:r].astype(np.float32), self.fill, self.outline) & (near > 0))
         self.ok = bool(self.ink.any()) and self.ink.mean() < 0.8
         if not self.ok:
             return
@@ -112,16 +214,8 @@ class Line:
         ends and most of its area is what the text sits on."""
         ends = np.zeros(band.shape[:2], bool)
         ends[:, :2] = ends[:, -2:] = True
-        code = (band >> 3).astype(np.int32) @ np.array([1024, 32, 1])
-        codes, counts = np.unique(code, return_counts=True)
-        tones = []
-        for k in counts.argsort()[::-1][:8]:    # flat surfaces: the two commonest colours are paper and ink
-            tone = np.median(band[code == codes[k]], axis=0)
-            if all(np.abs(tone - other).max() > 24 for other in tones):
-                tones.append(tone)
-            if len(tones) == 2:
-                break
-        near = [np.abs(band.astype(np.float32) - tone).max(-1) <= 16 for tone in tones]
+        tones = _tones(band, 8, 2)      # flat surfaces: the two commonest colours are paper and ink
+        near = [_cheb(band.astype(np.float32) - tone) <= 16 for tone in tones]
         if max(m.mean() for m in near) >= 0.35:
             mask = max(near, key=lambda m: m.mean() + m[ends].mean())
         else:
@@ -138,25 +232,182 @@ class Line:
         if mask.all() or not mask.any():
             return None
         colour = np.median(band[mask], axis=0)
-        return colour, float(np.median(np.abs(band[mask].astype(np.float32) - colour).max(-1)))
+        return colour, float(np.median(_cheb(band[mask].astype(np.float32) - colour)))
 
-    def _find_edges(self, off, wl, wt):
+    @staticmethod
+    def _letters(px, bg, noise):
+        """(fill, outline, surface, noise, glyph mask, fill mask, letter rows) of the whole line box, for this line's
+        letters only: the rows span most of its glyphs with their outline (an x-height line has small letters). Games draw letters of one tone inside a thin outline
+        of another; their middle rows are then mostly letter, and `_background` takes the fill or the outline for the
+        surface. Outlined letters: pieces of one tone that stay off the box's rim, each enclosed by a thin second tone
+        of clearly different brightness that is not a blend of the first with the rim's tone. Plain letters keep `bg`
+        unless it is one flat tone (`noise` low) that hardly touches the rim while forming strokes (black glyphs on a
+        glossy band). None: no change."""
+        H, W = px.shape[:2]
+        if H < 7 or W < 12:
+            return None
+        tones = np.array(_tones(px, 48, 6), np.float32)
+        f = px.astype(np.float32)
+        T = len(tones)
+        low, near = _cheb(f - tones[0]), np.zeros((H, W), np.intp)     # the nearest tone, the first on a tie
+        for i in range(1, T):
+            gap = _cheb(f - tones[i])
+            closer = gap < low
+            low[closer], near[closer] = gap[closer], i
+        lab = np.where(low <= 20, near, -1)
+        frame = np.ones((H, W), bool)
+        frame[2:-2, 2:-2] = False
+        rim = np.bincount(lab[frame] + 1, minlength=T + 1)[1:] / frame.sum()
+        s0 = int(rim.argmax())
+
+        band = max(3.0, 0.15 * H)
+        best = None
+        lum = [relative_luminance(t) for t in tones]
+        flat_lab, flat_f, inside = lab.ravel(), f.reshape(-1, 3), ~frame
+        for a in range(T):
+            n, comp = cv2.connectedComponents((lab == a).astype(np.uint8), connectivity=4)
+            if n < 3:
+                continue
+            outer = np.bincount(comp[frame], minlength=n)
+            size = np.bincount(comp.ravel(), minlength=n)
+            # Each piece's rim: its 4-neighbours outside it and off the box's frame, once per side they touch it.
+            free, piece = (comp == 0) & inside, comp > 0
+            below, above = free[:-1] & piece[1:], free[1:] & piece[:-1]
+            left, right = free[:, :-1] & piece[:, 1:], free[:, 1:] & piece[:, :-1]
+            i, j = np.flatnonzero(left), np.flatnonzero(right)
+            at = np.concatenate((np.flatnonzero(below), np.flatnonzero(above) + W, i + i // (W - 1), j + j // (W - 1) + 1))
+            of = np.concatenate((comp[1:][below], comp[:-1][above], comp[:, 1:][left], comp[:, :-1][right]))
+            tot = np.bincount(of, minlength=n)
+            can = (tot >= 4) & (outer <= 0.1 * size)
+            can[0] = False
+            if can.sum() < 2:
+                continue
+            # Rim pixels of each tone, per piece; unlabelled ones count for tone c when they blend a and c.
+            tone_of = flat_lab[at]
+            tinted = tone_of >= 0
+            blend_of, blend_px = of[~tinted], flat_f[at[~tinted]]
+            mixed = _mixes(blend_px[:, None], tones[a], tones)
+            hits = np.bincount(of[tinted] * T + tone_of[tinted], minlength=n * T) + \
+                np.bincount((blend_of[:, None] * T + np.arange(T))[mixed], minlength=n * T)
+            hits = hits.reshape(n, T)
+            blend = _mixes(tones, tones[a], tones[s0])
+            for c in range(T):
+                if c == a or (max(lum[a], lum[c]) + 0.05) / (min(lum[a], lum[c]) + 0.05) < 3 or blend[c]:
+                    continue
+                hit = hits[:, c]
+                ok = can & (hit >= 0.6 * tot)
+                if ok.sum() < 2:
+                    continue
+                fill = ok[comp]
+                if fill.mean() < 0.02 or fill.any(0).mean() < 0.4:
+                    continue
+                # Letter-high glyphs: the counters of dark letters are small holes of the light surface showing through.
+                # Pixel fonts join a glyph's strokes corner to corner, so a glyph is its pieces taken 8-connected.
+                tall = np.median(cv2.connectedComponentsWithStats(fill.astype(np.uint8), connectivity=8)[2][1:, 3])
+                if tall < 0.3 * H:
+                    continue
+                reach = cv2.distanceTransform((~fill).astype(np.uint8), cv2.DIST_L2, 3)
+                beyond = (reach > band) & (reach <= band + 2) & ~frame
+                if beyond.any() and float((lab[beyond] == c).mean()) > 0.35:
+                    continue        # a thick plate of the second tone, not an outline
+                enc = float(hit[ok].sum() / tot[ok].sum())
+                if best is None or enc > best[0]:
+                    best = (enc, a, c, fill)
+        if best is not None:
+            _, a, c, fill = best
+            edge, loose = lab == c, lab < 0
+            edge[loose] = _mixes(f[loose], tones[a], tones[c])
+            found = Line._outlined(f, lab, tones, a, c, fill, edge, band)
+            if found:
+                return found
+        own = _cheb(f - bg) <= 20
+        thin = cv2.erode(own.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2).sum() < 0.25 * own.sum()
+        if noise > 6 or own[frame].mean() >= 0.15 or not thin:
+            return None     # a busy scene's median is no letter colour
+        # `bg` hardly touches the rim and forms strokes, not an area: it is the letters' own tone, and the surface is
+        # the tone around those strokes that also reaches the rim. Unless a tone of its own hugs the strokes: that is
+        # an outline the search above missed (soft, anti-aliased letters), and the surface lies past it.
+        k = np.ones((3, 3), np.uint8)
+        around = (cv2.dilate(own.astype(np.uint8), k, iterations=2) > 0) & ~own
+        near = (cv2.dilate(own.astype(np.uint8), k) > 0) & ~own
+        past = (cv2.dilate(own.astype(np.uint8), k, iterations=3) > 0) & ~own & ~near
+
+        def major(m):
+            v = lab[m]
+            v = v[v >= 0]
+            return int(np.bincount(v).argmax()) if v.size else None
+        s, hug = major(past), major(near)
+        if s is None or rim[s] < 0.15 or hug is not None and hug != s and contrast_ratio(tones[hug], tones[s]) >= 1.5:
+            return None
+        surface_px = f[around & (lab == s)]
+        if not surface_px.size:
+            return None
+        colour = np.median(surface_px, axis=0)
+        return None, None, colour, float(np.median(_cheb(f[around] - colour))), None, None, None
+
+    @staticmethod
+    def _outlined(f, lab, tones, a, c, fill, edge, band):
+        """`_letters`' answer for letters of tone a outlined in tone c, or None when tone c is a plate the letters fill
+        rather than an outline drawn round them: an outline is thinner than the strokes it follows and gives way to the
+        surface right after; a plate is as wide as the strokes and goes on past that."""
+        H, W = f.shape[:2]
+        # The reader centres its box on its line: glyphs that miss the box's middle half belong to the lines above
+        # and below, whose letters reach into it.
+        n, groups, stats, _ = cv2.connectedComponentsWithStats(fill.astype(np.uint8), connectivity=8)
+        own = np.nonzero((stats[:, 1] < H - H // 4) & (stats[:, 1] + stats[:, 3] > H // 4))[0]
+        own = own[own > 0]
+        fill = np.isin(groups, own)
+        if not fill.any():
+            return None
+        # The outline is as thick as the outline pixels that border the surface lie from the fill; where the outlines
+        # of two lines touch, the pixels further out are the other line's.
+        reach = cv2.distanceTransform((~fill).astype(np.uint8), cv2.DIST_L2, 3)
+        loose = cv2.dilate((~(edge | fill)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        rim_px = reach[edge & ~fill & loose & (reach <= band)]
+        width = float(np.median(rim_px)) if rim_px.size else band
+        depth = cv2.distanceTransform(fill.astype(np.uint8), cv2.DIST_L2, 3)
+        stroke = 2 * float(np.median(depth[fill & (depth >= cv2.dilate(depth, np.ones((3, 3), np.uint8)) - 1e-6)]))
+        past = (reach > width + 0.5) & (reach <= width + 2.5)
+        past[:2], past[-2:], past[:, :2], past[:, -2:] = False, False, False, False
+        if width >= 0.7 * stroke and past.any() and float((lab[past] == c).mean()) > 0.15:
+            return None
+        glyph = fill | edge & (reach <= min(band, width + 1))
+        top, bottom = np.median(stats[own, 1]), np.median(stats[own, 1] + stats[own, 3])
+        rows = (int(round(top - width)), int(round(bottom + width)))
+        # What the letters sit on lies just around them; past the box's rim may already be another element.
+        around = (cv2.dilate(glyph.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2) > 0) & ~glyph
+        rest = lab[around]
+        rest = rest[(rest >= 0) & (rest != c)]
+        if not rest.size:
+            return None
+        surface_px = f[around & (lab == np.bincount(rest).argmax())]
+        colour = np.median(surface_px, axis=0)
+        return tones[a], tones[c], colour, float(np.median(_cheb(surface_px - colour))), glyph, fill, rows
+
+    def _find_edges(self, off, px, wl, wt):
         """`off` marks window pixels that are not the line's background. An edge is the first row (or column) out from
         the text's centre that is off-background across the whole line and beyond one end of it: an underline stops
-        with the text, a container does not."""
+        with the text, a container does not. `px` (int16 window pixels, outlined lines only) adds the boundary test."""
         l, t, r, b = self.box[0] - wl, self.box[1] - wt, self.box[2] - wl, self.box[3] - wt
         H, W = off.shape
 
-        def first(m, lo, hi, order):
-            """m is (lines, length); lo..hi the text's span along the length."""
+        def first(m, p, lo, hi, order, inward):
+            """m is (lines, length) and p its pixels or None; lo..hi the text's span along the length. With p, past the
+            text the edge is a boundary: it differs from the line next to it on the text's side (an outlined letter's
+            stem beside a dark frame does not, the frame goes on). Plain lines keep the first off-background line:
+            there the test moves edges onto scenery and filled key caps and finds no stem."""
             for i in order:
                 row = m[i]
-                if row[lo:hi].mean() >= 0.97 and max(row[:lo].mean() if lo else 0, row[hi:].mean() if hi < len(row)
-                                                     else 0) >= 0.9:
-                    return i
+                if row[lo:hi].mean() < 0.97:
+                    continue
+                step = _cheb(p[i] - p[i + inward]) > EDGE_STEP if p is not None and 0 <= i + inward < len(m) \
+                    else None
+                for end in (slice(0, lo), slice(hi, None)):
+                    if row[end].size and row[end].mean() >= 0.9 and (step is None or step[end].mean() >= 0.5):
+                        return i
             return None
         mid = (t + b) // 2
-        top, bottom = first(off, l, r, range(mid, -1, -1)), first(off, l, r, range(mid, H))
+        top, bottom = first(off, px, l, r, range(mid, -1, -1), 1), first(off, px, l, r, range(mid, H), -1)
         if top is not None:
             self.edges["top"] = wt + top + 1
         if bottom is not None:
@@ -165,8 +416,9 @@ class Line:
         if y1 - y0 < 4:
             return
         h, cols = b - t, off.T
-        left = first(cols, y0, y1, range(min(l + h, (l + r) // 2), -1, -1))
-        right = first(cols, y0, y1, range(max(r - h, (l + r) // 2), W))
+        pc = None if px is None else px.transpose(1, 0, 2)
+        left = first(cols, pc, y0, y1, range(min(l + h, (l + r) // 2), -1, -1), 1)
+        right = first(cols, pc, y0, y1, range(max(r - h, (l + r) // 2), W), -1)
         if left is not None:
             self.edges["left"] = wl + left + 1
         if right is not None:
@@ -174,9 +426,20 @@ class Line:
 
     def _drop_crossed(self, px, wl, wt):
         """Forget edges the text runs across: on a see-through panel the scene behind changes tone under the words.
-        Past a real container edge the letters stop; across a mere tone change the same rows still differ."""
+        Past a real container edge the letters stop; across a mere tone change the same rows still differ. Outlined
+        letters show it directly: their enclosed fill goes on across the line."""
         l, t, r, b = self.box[0] - wl, self.box[1] - wt, self.box[2] - wl, self.box[3] - wt
         h = b - t
+        fill = pieces = None
+        if self.letter_fill is not None:     # the letters' own fill, in window pixels, and all letters of their tones
+            fill = np.zeros(px.shape[:2], bool)
+            fill[t:b, l:r] = self.letter_fill
+            near = _cheb(px - self.fill) <= 24
+            n, comp = cv2.connectedComponents(near.astype(np.uint8), connectivity=4)
+            tot, hit = _rim(comp, n, ~near & _two_tone(px, self.fill, self.outline))
+            ok = (tot >= 4) & (hit >= 0.6 * tot)
+            ok[0] = False
+            pieces = ok[comp]
         for side, at in list(self.edges.items()):
             level, after = side in ("left", "right"), side in ("right", "bottom")
             at -= wl if level else wt
@@ -191,10 +454,21 @@ class Line:
             if reach > 0.6 * h or ruled:
                 del self.edges[side]
                 continue
+            if fill is not None:
+                f = (fill[t:b] if level else fill[:, l:r].T).T       # (along, across)
+                inside, outside = (f[max(0, at - 2):at], f[at + 1:at + 3]) if after else \
+                    (f[at:at + 2], f[max(0, at - 3):max(0, at - 1)])
+                # ... or letters of the same tones follow just past it: the words go on over a change in the scene.
+                g = (pieces[t:b] if level else pieces[:, l:r].T).T
+                far = round((0.6 if level else 0.25) * h)
+                follow = g[at + 1:at + 1 + far] if after else g[max(0, at - 1 - far):max(0, at - 1)]
+                if len(inside) and len(outside) and (inside.any(0) & outside.any(0)).sum() >= 2 or follow.sum() >= 4:
+                    del self.edges[side]
+                continue
             if not len(inside) or not len(outside):
                 continue
             inside, outside = inside.mean(0), outside.mean(0)
-            ink = np.abs(inside - self.bg).max(-1) > 40
+            ink = _cheb(inside - self.bg) > 40
             if ink.sum() < 2 or (~ink).sum() < 2:
                 continue
             within = np.abs(inside[ink].mean(0) - inside[~ink].mean(0)).max()
@@ -202,23 +476,29 @@ class Line:
             # ... and further letters of the same colour follow within a letter's width.
             far = round((0.8 if level else 0.25) * h)
             zone = z[at + 1:at + 1 + far] if after else z[max(0, at - 1 - far):max(0, at - 1)]
-            more = float((np.abs(zone - inside[ink].mean(0)).max(-1) < 48).mean()) if zone.size else 0
+            more = float((_cheb(zone - inside[ink].mean(0)) < 48).mean()) if zone.size else 0
             if beyond > 0.35 * within or 0.02 < more < 0.5:
                 del self.edges[side]
 
     def _own(self, ink):
         """Ink of this line only, and `body`, the rows its small letters fill: what hangs in from the line above or
-        below touches the box border and misses those rows."""
-        rows = ink.sum(1).astype(np.float32)
-        n = len(rows)
-        rows = np.convolve(rows, [0.25, 0.5, 0.25], "same") if n >= 5 else rows
-        peak = n // 4 + int(rows[n // 4:max(n // 4 + 1, n - n // 4)].argmax())
-        y0 = y1 = peak
-        while y0 > 0 and rows[y0 - 1] >= 0.4 * rows[peak]:
-            y0 -= 1
-        while y1 < n - 1 and rows[y1 + 1] >= 0.4 * rows[peak]:
-            y1 += 1
+        below touches the box border and misses those rows. A row inked from end to end of a line's box is no letters'
+        but a fill's: a panel in the letters' colour that the box reaches into would otherwise outweigh them. A box
+        mostly inked had its surface misjudged and stays whole for the caller to refuse.
+        `letter_body` leaves out runs of ink longer than one and a half times the box is tall as well: a panel under
+        part of the line is no letters' either. The leading between lines is measured with it; the runs stay ink, and
+        in `body`, for the checks that look for plates and rules."""
+        fill = None
+        if ink.shape[1] >= 2 * ink.shape[0] and ink.mean() < 0.8:
+            ink = ink & (ink.mean(1) < 0.98)[:, None]
+            fill = _long_runs(ink, 3 * ink.shape[0] // 2)
+        n = len(ink)
+        y0, y1 = _filled_rows(ink.sum(1))
         self.body = [self.inner[1] + y0, self.inner[1] + y1 + 1]
+        self.letter_body = list(self.body)
+        if fill is not None and fill.any() and fill.sum() <= 0.5 * ink.sum():
+            f0, f1 = _filled_rows((ink & ~fill).sum(1))
+            self.letter_body = [self.inner[1] + f0, self.inner[1] + f1 + 1]
         lab, comps = _components(ink)
         wide, on = ink.shape[1], {side: self.edges.get(side) == self.inner[i]
                                   for i, side in enumerate(("left", "top", "right", "bottom"))}
@@ -291,10 +571,141 @@ def _components(mask, connectivity=8):
     return lab, stats[1:].tolist()
 
 
+def _filled_rows(rows):
+    """(first, last) of the rows around the fullest one in the middle half that hold at least 0.4 times its ink."""
+    rows = rows.astype(np.float32)
+    n = len(rows)
+    rows = np.convolve(rows, [0.25, 0.5, 0.25], "same") if n >= 5 else rows
+    peak = n // 4 + int(rows[n // 4:max(n // 4 + 1, n - n // 4)].argmax())
+    y0 = y1 = peak
+    while y0 > 0 and rows[y0 - 1] >= 0.4 * rows[peak]:
+        y0 -= 1
+    while y1 < n - 1 and rows[y1 + 1] >= 0.4 * rows[peak]:
+        y1 += 1
+    return y0, y1
+
+
+def _long_runs(mask, n):
+    """The pixels of `mask` in horizontal runs longer than n."""
+    return cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, n + 1), np.uint8),
+                            borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+
+
 # ---------------------------------------------------------------- D1 clipping
 
+def _bare_fill(ctx, ln):
+    """{side: px} of an outlined line: letter fill at the line's ends with nothing of the outline between it and what
+    lies beyond. Intact outlined letters show none; letters cut by a clip, or covered by something drawn over them, do.
+    None when the outline is open inside the line as well (a shadow style, not a cut)."""
+    l, t, r, b = ln.box
+    x0, y0, x1, y1 = max(0, l - 2), max(0, t - 2), min(ctx.w, r + 2), min(ctx.h, b + 2)
+    px = ctx.rgb[y0:y1, x0:x1].astype(np.float32)
+    to_fill = _cheb(px - ln.fill)
+    glyph, own = _two_tone(px, ln.fill, ln.outline), _cheb(px - ln.outline)
+    # The outline is what meets the surroundings. Read the other way round (the outline taken for the fill), the
+    # "outline" hardly meets them, the "fill" does all along and every stroke looks cut: nothing here can be judged.
+    around = cv2.dilate((~glyph).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    if 4 * (around & (own <= 24)).sum() < (around & (to_fill <= 10)).sum():
+        return None
+    n, comp, stats, _ = cv2.connectedComponentsWithStats((to_fill <= 10).astype(np.uint8), connectivity=4)
+    # Letters only: pieces no wider than a letter that the outline closes round on nearly every side. A surface of the
+    # fill's own colour breaks into such pieces between the letters too, but its pieces border other things as well.
+    # A letter a clip cut is closed on three sides and meets what lies beyond on the fourth: a flat surface, not the
+    # outline. It must count, or the cut hides itself. A soft outline is no cut: past its blend lies the outline.
+    tot, hit = _rim(comp, n, own <= 24, sides=True)
+    beyond = np.stack([(own > 48) & (_cheb(px - _shifted(px, -dy, -dx)) <= 24) for dy, dx in RIM_SIDES])
+    _, alien = _rim(comp, n, beyond, sides=True)
+    cut = ((hit.sum(0) - hit) >= 0.75 * np.maximum(tot.sum(0) - tot, 1)) & (alien >= 0.75 * np.maximum(tot, 1))
+    closed = (hit.sum(0) >= 0.75 * np.maximum(tot.sum(0), 1)) | cut.any(0)
+    small = (stats[:, cv2.CC_STAT_WIDTH] <= 1.5 * (b - t)) & (stats[:, cv2.CC_STAT_HEIGHT] <= 1.2 * (b - t)) & closed
+    small[0] = False
+    letters = small[comp]
+    if letters.sum() < 8:
+        return None
+    rows, cols = np.nonzero(letters.any(1))[0], np.nonzero(letters.any(0))[0]
+    zones = {"left": (np.s_[:, cols[0]:cols[0] + 2], (0, -1)), "right": (np.s_[:, cols[-1] - 1:cols[-1] + 1], (0, 1)),
+             "top": (np.s_[rows[0]:rows[0] + 2], (-1, 0)), "bottom": (np.s_[rows[-1] - 1:rows[-1] + 1], (1, 0))}
+    bare, ends, everywhere = {}, np.zeros_like(letters), np.zeros_like(letters)
+    for side, (zone, (dy, dx)) in zones.items():
+        open_ = letters & ~_shifted(glyph, dy, dx, fill=True)    # past the window counts as covered: nothing is known
+        here = np.zeros_like(letters)
+        here[zone] = True
+        bare[side] = int((open_ & here).sum())
+        ends |= here
+        everywhere |= open_
+    return None if (everywhere & ~ends).sum() > max(3, 0.02 * letters.sum()) else bare
+
+
+def _colours(px):
+    """The distinct colours of `px` (..., 3), commonest first."""
+    q = px.reshape(-1, 3).astype(np.int32)
+    u, n = np.unique(q[:, 0] << 16 | q[:, 1] << 8 | q[:, 2], return_counts=True)
+    u = u[np.argsort(-n, kind="stable")]
+    return np.stack([u >> 16, u >> 8 & 255, u & 255], 1).astype(np.int16)
+
+
+def _spans(mask):
+    """[start, end) of each run of True in a 1-D mask."""
+    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+
+
+def _changes(row):
+    """How often the colour changes along a row of pixels."""
+    return int((_cheb(row[1:] - row[:-1]) > 24).sum())
+
+
+def _hidden_feet(ctx, ln):
+    """(y, x0, x1): the top edge of an element drawn over the lower part of the line's letters, else None. Below the
+    letters' middle a row of one tone runs straight through the letters and the gaps between them, and on past their
+    end; the two rows under it are as straight, in tones of their own that neither the surface (what the letters' top
+    rows mostly show) nor the letters' middle row has; and the letters, a fill inside an outline, run their fill
+    straight down into it about as often as it crosses their middle. An edge as dark as their outline hides the cut
+    from the bare-fill test. Letters that only stand on an edge put their outline on it, not their fill."""
+    l, t, r, b = ln.tight
+    h = b - t
+    xa, xb = max(0, l - h), min(ctx.w, r + h)
+    for y in range(t + max(3, h // 2), min(b + 1, ctx.h - 2)):
+        row = ctx.rgb[y, xa:xb].astype(np.int16)
+        c = _colours(row[l - xa:r - xa])[0]
+        x0, x1 = max(_spans(_cheb(row - c) <= 8), key=lambda s: min(s[1], r - xa) - max(s[0], l - xa))
+        x0, x1 = int(x0) + xa, int(x1) + xa
+        a, z = max(x0, l), min(x1, r)
+        if z - a < max(24, 3 * (y - t)) or x0 > l - 2 and x1 < r + 2:
+            continue        # too short, or it stops with the letters: an underline, not an element's edge
+        bands = [ctx.rgb[y + k, a:z].astype(np.int16) for k in (1, 2)]
+        tones = [_colours(band)[0] for band in bands]
+        if any((_cheb(band - tone) <= 8).mean() < 0.9 for band, tone in zip(bands, tones)):
+            continue
+        strip = ctx.rgb[t:y, a:z].astype(np.int16)
+        top, mid = strip[:3].reshape(-1, 3), strip[(y - t) // 2]
+        surface = _colours(top)[0]
+        if (_cheb(top - surface) <= 40).mean() < 0.3 or _cheb(c - surface) <= 48 \
+                or any(_cheb(tone - surface) <= 24 or (_cheb(mid - tone) <= 24).mean() >= 0.1 for tone in tones):
+            continue        # no surface to tell, or the edge and its bands are the line's own surroundings
+        letter = _cheb(mid - surface) > 40
+        ink = mid[letter]
+        if len(ink) < 8:
+            continue
+        pair = []
+        for q in _colours(ink):
+            if all(_cheb(q - p) > 48 for p in pair) and (_cheb(ink - q) <= 32).mean() >= 0.15:
+                pair.append(q)
+            if len(pair) == 2:
+                break
+        if len(pair) < 2:
+            continue        # one-tone letters end on an edge and are cut by it alike
+        # The outline is the tone that borders the surface; the fill lies inside it.
+        rim = letter & ~(np.r_[False, letter[:-1]] & np.r_[letter[1:], False])
+        fill = min(pair, key=lambda q: (rim & (_cheb(mid - q) <= 32)).sum() / max(1, (letter & (_cheb(mid - q) <= 32)).sum()))
+        into = (_cheb(strip[-1] - fill) <= 32) & (_cheb(strip[-2] - fill) <= 32)
+        if into.sum() >= max(6, 0.5 * (_cheb(mid - fill) <= 32).sum()) and _changes(strip[-1]) >= 0.6 * _changes(mid):
+            return y, x0, x1
+    return None
+
+
 def detect_clipping(ctx):
-    out = []
+    out, flush = [], []
     border = {"left": 0, "top": 0, "right": ctx.w, "bottom": ctx.h}
     for ln in ctx.lines:
         if ln.letters < 2 or abs(ln.angle) >= 4:
@@ -303,7 +714,29 @@ def detect_clipping(ctx):
         if ln.sure and ln.text.rstrip().endswith(("…", "...")) and ln.letters >= 3:
             out.append(_candidate(ctx, "clipping", "low", 0.3, ln.tight, "line shortened with an ellipsis",
                                   text=ln.text, kind="ellipsis"))
-        if ln.paper < 0.5:
+        # Outlined letters tell a cut from a tight fit themselves; plain ones need one flat surface around them.
+        bare = _bare_fill(ctx, ln) if ln.outline is not None and ln.letters >= 3 else None
+        # A pixel or two is noise; a cut bares a letter's whole side. At the bottom one cut descender bares only the
+        # width of its stem, two pixels in a small game font ("accessorv", "enqravements", a chat frame's lower edge).
+        cut = sorted((side for side in bare or {} if bare[side] >= (2 if side == "bottom" else 3)),
+                     key=lambda side: -bare[side])
+        if cut:
+            where = " and ".join(f"{side} {'end' if side in ('left', 'right') else 'edge'} ({bare[side]} px)"
+                                 for side in cut)
+            out.append(_candidate(ctx, "clipping", "high" if ln.sure else "medium", 0.92, ln.tight,
+                                  f"letters are cut at the line's {where}: their fill meets what lies beyond with no "
+                                  "outline (a clip, or something drawn over them)", text=ln.text,
+                                  side=cut[0], sides=cut, bare_px=bare[cut[0]], kind="bare_fill"))
+            continue
+        # Letters that lost their feet stop reading cleanly; ones that only stand on an edge still read.
+        if ln.confidence < 0.97 and ln.letters >= 3 and (hid := _hidden_feet(ctx, ln)) is not None:
+            y, x0, x1 = (v + ctx.region[i] for v, i in zip(hid, (1, 0, 0)))
+            out.append(_candidate(ctx, "clipping", "medium", 0.8, ln.tight, "the letters' lower part is hidden under an "
+                                  f"element drawn over them: its edge at y={y} runs straight through them and the gaps "
+                                  f"between them from x={x0} to x={x1}, and their fill runs into it", text=ln.text,
+                                  side="bottom", edge=y, kind="hidden_feet"))
+            continue
+        if ln.paper < 0.5 and bare is None:
             continue
         il, it, _, _ = ln.inner
         ink = ln.ink[t - it:b - it, l - il:r - il]
@@ -319,6 +752,9 @@ def detect_clipping(ctx):
                                           text=ln.text, side=side, ink_px=px, kind="image_border"))
                 break
             edge = ln.edges.get(side)
+            if edge is not None and abs(edge - at) <= 1 and ln.letters >= 3 and bare is not None:
+                flush.append((ln, side, edge, at - edge if side == "left" else edge - at if side == "right" else 1))
+                break
             if edge is not None and abs(edge - at) <= 1 and ln.letters >= 3:
                 # Not softened when the reader is still sure of the words: its confidence on cut letters swings with
                 # the cut's depth and the inference device, and it misreads cut letters with confidence ("Ouest loa").
@@ -341,15 +777,99 @@ def detect_clipping(ctx):
                                       ln.tight, f"text stops {near} px before {'the image' if whole else 'its container'}'s right edge but starts "
                                       f"{l - start} px in: cut off or cramped", text=ln.text, side="right",
                                       gap_px=near, kind="no_room"))
+    return out + _flush_findings(ctx, flush)
+
+
+def _room(ctx, ln, side):
+    """Margin the line keeps at its `side` end: up to its container's edge there, else the run of its own surface beyond
+    its letters (median over the rows of its letters)."""
+    l, t, r, b = ln.tight
+    edge = ln.edges.get(side)
+    if edge is not None:
+        return l - edge if side == "left" else edge - r
+    y0, y1 = ln.rows or ln.body
+    reach = max(4, b - t)
+    strip = ctx.rgb[max(0, y0):y1, r:min(ctx.w, r + reach)] if side == "right" else \
+        ctx.rgb[max(0, y0):y1, max(0, l - reach):l][:, ::-1]
+    if not strip.size:
+        return 0
+    same = _cheb(strip.astype(np.int16) - ln.bg.astype(np.int16)) <= 24
+    return int(np.median(np.argmin(np.pad(same, ((0, 0), (0, 1))), axis=1)))
+
+
+def _alike_in_row(ctx, ln, side):
+    """The other lines of `ln`'s row that are as tall, about as wide and keep the same room at their `side` end: labels
+    repeated along a bar (a hotbar's slot keys), each placed alike in its own cell."""
+    l, t, r, b = ln.tight
+    w, room = r - l, _room(ctx, ln, side)
+    return [o for o in ctx.lines if o is not ln and o.letters >= 2 and (o.tight[2] <= l or o.tight[0] >= r)
+            and abs(o.tight[1] - t) <= 2 and abs(o.tight[3] - b) <= 2
+            and abs(o.tight[2] - o.tight[0] - w) <= max(2, 0.15 * w) and abs(_room(ctx, o, side) - room) <= 1]
+
+
+def _flush_findings(ctx, flush):
+    """Lines that touch their container's edge with no margin: a missing margin, or a cut that fell between two letters.
+    Several lines of one column that end on the same right edge are cut by it: ragged ends never line up, while a clip
+    ends each line it cuts on its one column. Left-aligned lines start on one edge by design: there the block lacks a
+    margin, or runs on under what is drawn over it."""
+    out, done = [], set()
+    for i, (ln, side, edge, gap) in enumerate(flush):
+        if i in done:
+            continue
+        level = side in ("left", "right")
+        same = [j for j, (o, s, e, g) in enumerate(flush) if level and s == side and abs(e - edge) <= 1]
+        # Wrapped lines that both reach the edge end a pixel apart ("players and" / "item Survivor"), cut ones do not.
+        if len(same) >= 2 and (side == "left" or len({flush[j][0].tight[2] for j in same}) < len(same)):
+            done.update(same)
+            members = [flush[j][0] for j in same]
+            top, bottom = min(m.tight[1] for m in members), max(m.tight[3] for m in members)
+            x0, x1 = min(m.tight[0] for m in members), max(m.tight[2] for m in members)
+            # The block's other lines (ending short of the edge) are part of what runs on under it.
+            block = [o for o in ctx.lines if o.letters >= 2 and top <= o.tight[1] and o.tight[3] <= bottom
+                     and min(o.tight[2], x1) - max(o.tight[0], x0) >= 0.5 * (o.tight[2] - o.tight[0])]
+            box = members[0].tight
+            for o in block + members:
+                box = _union(box, o.tight)
+            at, sure = edge + ctx.region[0], any(m.sure for m in members)
+            ordered = sorted(dict.fromkeys(block + members), key=lambda o: (o.tight[1], o.tight[0]))   # reading order
+            text = " / ".join(o.text for o in ordered)
+            if side == "right":
+                out.append(_candidate(ctx, "clipping", "high" if sure else "medium", 0.9, box, f"{len(members)} lines "
+                                      f"of one text block end exactly on the same right edge (x={at}): the text runs on "
+                                      "past it, cut there or hidden under what is drawn over it", text=text, side=side,
+                                      kind="block_cut", edge=at, lines=len(members)))
+                continue
+            gap = min(flush[j][3] for j in same)
+            out.append(_candidate(ctx, "clipping", "medium" if gap <= 0 and sure else "low", 0.6 - 0.2 * gap, box,
+                                  f"{len(members)} lines of one text block start exactly on their container's left edge "
+                                  f"(x={at})" + (" with no margin: a missing margin, or the block runs on under what is "
+                                                 "drawn over it" if gap <= 0 else "; their letters look whole"),
+                                  text=text, side=side, kind="block_flush", gap_px=gap, edge=at, lines=len(members)))
+            continue
+        # A label that fills its button from edge to edge is cramped; a line cut between two letters keeps the room
+        # it had at its other end. A clip cuts one label short, not each of a row of labels alike.
+        other = {"left": "right", "right": "left"}.get(side)
+        room = other is not None and _room(ctx, ln, other) > max(2, 0.15 * (ln.tight[3] - ln.tight[1]))
+        alike = _alike_in_row(ctx, ln, side) if level and gap <= 0 else []
+        out.append(_candidate(ctx, "clipping", "medium" if gap <= 0 and ln.sure and room and len(alike) < 2 else "low",
+                              0.6 - 0.2 * gap, ln.tight, f"text touches its container's {side} edge"
+                              + (f" with no margin, as {len(alike)} labels like it in its row do: the row's layout"
+                                 if len(alike) >= 2 else
+                                 " with no margin: a missing margin, or a cut that fell between two letters"
+                                 if gap <= 0 and room else " with no margin" if gap <= 0 else "; its letters look whole"),
+                              text=ln.text, side=side, kind="flush", gap_px=gap,
+                              edge=edge + ctx.region[0 if level else 1]))
     return out
 
 
 # ---------------------------------------------------------------- D2 overlap
 
 def _mode(values, tol=1):
-    """Centre of the most populated run of values within +-tol."""
-    vals, counts = np.unique(values, return_counts=True)
-    return int(vals[np.argmax([counts[(vals >= v - tol) & (vals <= v + tol)].sum() for v in vals])])
+    """Centre of the most populated run of values within +-tol, among the values present (non-negative integers: rows
+    of a line); the lowest on a tie."""
+    counts = np.bincount(values)
+    near = np.convolve(counts, np.ones(2 * tol + 1, np.int64))[tol:tol + len(counts)]
+    return int(np.argmax(np.where(counts > 0, near, -1)))
 
 
 def _second_baseline(ln):
@@ -362,15 +882,16 @@ def _second_baseline(ln):
     if cols.sum() < 12 or h < 8:
         return None
     bottoms, tops = h - 1 - np.argmax(ink[::-1], axis=0), np.argmax(ink, axis=0)
-    win, rows = max(8, 2 * h), []
+    win, rows, spans = max(8, 2 * h), [], []
     for x0 in range(0, max(1, w - win + 1), max(3, h // 3)):
         sel = cols[x0:x0 + win]
         if sel.sum() >= 4:
             top, bottom = tops[x0:x0 + win][sel], bottoms[x0:x0 + win][sel]
-            rows.append((_mode(top), _mode(bottom), np.quantile(top, 0.1), np.quantile(bottom, 0.9)))
+            rows.append((_mode(top), _mode(bottom)))
+            spans.append((top, bottom))
     if len(rows) < 4:
         return None
-    ts, bs, highest, lowest = np.array(rows).T
+    ts, bs = np.array(rows, np.float64).T
     hm = int(np.median(bs - ts))
     single = np.abs(bs - ts - hm) <= 1
     if single.sum() < 3:
@@ -390,11 +911,73 @@ def _second_baseline(ln):
     if min(at_lo.sum(), at_hi.sum()) < 2 or sum(a != b for a, b in zip(seq, seq[1:])) > 2:
         return None
     upper, lower = np.median(b1[at_lo]), np.median(b1[at_hi])
+    highest = np.array([np.quantile(top, 0.1) for top, _ in spans])
+    lowest = np.array([np.quantile(bottom, 0.9) for _, bottom in spans])
     # Somewhere each line must stand alone. In "HP 77 wave 3" the bars and slants look like a raised baseline, but the
     # stems beside them still reach the true one.
     if lowest[single][at_lo].min() > (upper + lower) / 2 or highest[single][at_hi].max() < (lo + hi) / 2:
         return None
     return d if abs(lower - upper - d) <= max(0.5, 0.1 * d) else None
+
+
+def _hidden_line(ctx, ln):
+    """(rows, zone box) when a second line is drawn a little lower over this outlined line, else None: along a
+    stretch of several letters the bottoms settle d rows below the line's own baseline while the tops stay, and the rows
+    between are inked across the stretch about as densely as the line's own letter rows, as a second line's letter
+    bodies are. Descenders and the next line's ascenders leave most of those rows nearly empty; a key cap or a pill
+    drawn round a word fills them with long runs of one colour. Under plain letters the same outline is just as often a
+    key cap, an underline, a pill, the next line's ascenders or a baseline drifting across a tilted page, so only
+    outlined letters (game fonts) are judged. A line drawn higher cannot be told from capitals and digits this way."""
+    if ln.fill is None:
+        return None
+    l, t = ln.inner[:2]
+    x, y = ln.tight[:2]
+    ink = ln.ink[y - t:ln.tight[3] - t, x - l:ln.tight[2] - l]
+    h, w = ink.shape
+    cols = ink.any(0)
+    if cols.sum() < 12 or h < 8:
+        return None
+    bottoms, tops = h - 1 - np.argmax(ink[::-1], axis=0), np.argmax(ink, axis=0)
+    win, step = max(8, 2 * h), max(3, h // 3)
+    seen = []
+    for x0 in range(0, max(1, w - win + 1), step):
+        sel = cols[x0:x0 + win]
+        if sel.sum() >= 4:
+            seen.append((x0, _mode(tops[x0:x0 + win][sel]), _mode(bottoms[x0:x0 + win][sel])))
+    if len(seen) < 4:
+        return None
+    top = _mode(np.array([wt for _, wt, _ in seen]))
+    # The line's own baseline shows in its clean stretches; a hidden line and descenders only lower it. Stretches whose
+    # top stands higher than the line's do not count: two labels side by side at two heights, joined by the reader,
+    # are not one line.
+    bottom = int(np.percentile([wb for _, wt, wb in seen if wt >= top - 1], 25))
+    need = max(3, round(0.3 * (bottom - top)))
+    body = ink[top:bottom + 1].mean()
+    rgb = ctx.rgb[y:ln.tight[3], x:ln.tight[2]].astype(np.int16)
+    run, best = [], None
+    for x0, wt, wb in seen:
+        zone = ink[bottom + 1:wb + 1, x0:x0 + win]
+        # Ink reaching the box's border belongs to a neighbour cut by it, not to a line hidden inside. The first row
+        # under the baseline still holds the line's own outline.
+        moved = abs(wt - top) <= 1 and wb - bottom >= need and wb <= h - 2 and zone.any(0).mean() >= 0.6 and \
+            np.median(zone[1:].mean(1)) >= 0.8 * body and not _plate(rgb[bottom + 1:wb + 1, x0:x0 + win], zone,
+                                                                      bottom - top)
+        run = run + [(x0, wb)] if moved and run and run[-1][0] == x0 - step else [(x0, wb)] if moved else []
+        if len(run) >= 3 and (best is None or len(run) > best[0]):
+            low = max(b for _, b in run)
+            best = (len(run), low - bottom, [x + run[0][0], y + bottom + 1, x + x0 + win, y + low + 1])
+    return best and best[1:]
+
+
+def _plate(px, ink, tall):
+    """True when most of `ink` lies in runs of one colour longer than a letter is tall: a filled shape or a rule, not
+    letter strokes."""
+    same = (_cheb(px[:, 1:] - px[:, :-1]) <= 24) & ink[:, 1:] & ink[:, :-1]
+    long = 0
+    for row in same:
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], row.astype(np.int8), [0]])))
+        long += sum(b - a + 1 for a, b in zip(edges[::2], edges[1::2]) if b - a + 1 > tall)
+    return long > 0.5 * ink.sum()
 
 
 def _crossing_edge(steps):
@@ -485,10 +1068,225 @@ def _surface_inside(ctx, ln):
     return None
 
 
+def _word_end(cols, k, h):
+    """Whether the edge between columns k-1 and k of a line whose inked columns are `cols` is where one of its words
+    starts or ends: on one side at most an outline's column of ink, then a gap wider than letters are spaced. Labels
+    of separate cells that the reader joins into one line (a hotbar's slot keys) stand flush on their cells' borders."""
+    for side in (cols[:k][::-1], cols[k:]):
+        run = len(side) if side.all() else int(np.argmin(side))
+        rest = side[run:]
+        if run <= 1 and (len(rest) if not rest.any() else int(np.argmax(rest))) >= max(2, round(0.2 * h)):
+            return True
+    return False
+
+
+def _covered_edge(ctx, ln):
+    """x of an element edge the line's letters are drawn over, else None: on a flat surface a straight edge runs on
+    above and below the line, letters of one of its words stand on both sides of it and cover it (no other line's
+    strokes)."""
+    l, t, r, b = ln.tight
+    h = b - t
+    a = max(3, round(0.3 * h))
+    if ln.noise > 4 or t - a - 1 < 0 or b + a + 1 > ctx.h:
+        return None
+    above = (ctx.gx[t - a - 1:t - 1, l:r] > EDGE_STEP).mean(0)
+    below = (ctx.gx[b + 1:b + a + 1, l:r] > EDGE_STEP).mean(0)
+    il, it = ln.inner[:2]
+    ink = ln.ink[t - it:b - it, l - il:r - il]
+    cols = ink.any(0)
+    for k in np.nonzero((above >= 0.9) & (below >= 0.9))[0]:
+        x = l + k
+        if not (cols[:max(0, k - 2)].any() and cols[k + 3:].any()) or ink[:, max(0, k - 1):k + 1].any(1).mean() < 0.3 \
+                or _word_end(cols, k, h):
+            continue        # at the line's end (a margin question), in or at the edge of a gap between its words
+        if any(o is not ln and o.tight[0] <= x < o.tight[2] and (o.tight[1] < t and o.tight[3] > t - a - 2 or
+               o.tight[3] > b and o.tight[1] < b + a + 2) for o in ctx.lines):
+            continue        # the strokes above or below are a neighbouring line's letters
+        x0 = max(0, x - 3)
+        zone = np.concatenate([ctx.rgb[t - a - 1:t - 1, x0:x + 3], ctx.rgb[b + 1:b + a + 1, x0:x + 3]])
+        if len(np.unique(zone.reshape(-1, 3), axis=0)) > 0.35 * zone.shape[0] * zone.shape[1]:
+            continue        # a picture behind the label (a map, a scene through a banner): UI chrome has few colours
+        # A frame or a bevel is drawn to be seen; a grid, a map's tile lines or a scenery boundary behind the text stand
+        # out from the surface far less than its letters do.
+        edge = np.median(_cheb(zone[:, max(0, x - 2) - x0:x + 3 - x0].astype(np.float32) - ln.bg).max(1))
+        if edge < 0.25 * np.median(_cheb(ctx.rgb[it:it + ln.ink.shape[0], il:il + ln.ink.shape[1]][ln.ink] - ln.bg)):
+            continue
+        if ln.fill is not None:
+            strip = zone[:, x - 1 - x0:x + 1 - x0].reshape(-1, 3).astype(np.float32)
+            fill = (_cheb(strip - ln.fill) <= 24).mean()
+            if fill > 0.1 and fill + (_cheb(strip - ln.outline) <= 24).mean() > 0.3:
+                continue    # strokes of this line's tones: letters of lines above and below that were not read
+        return int(x)
+    return None
+
+
+def _end_run(ctx, ln, side):
+    """How far the colour just past the line's `side` end (a pixel past its letters' outline) runs on, median over the
+    rows of its letters: a label with room keeps its surface for a while, one that fills its button meets the cap."""
+    l, t, r, b = ln.tight
+    y0, y1 = ln.rows or ln.body
+    reach = max(4, b - t)
+    strip = ctx.rgb[max(0, y0):y1, r + 1:min(ctx.w, r + 1 + reach)] if side == "right" else \
+        ctx.rgb[max(0, y0):y1, max(0, l - 1 - reach):max(0, l - 1)][:, ::-1]
+    if not strip.size:
+        return 0
+    s = strip.astype(np.int16)
+    same = _cheb(s - s[:, :1]) <= 24
+    return int(np.median(np.argmin(np.pad(same, ((0, 0), (0, 1))), axis=1)))
+
+
+def _covered_rule(ctx, ln):
+    """y of a frame's horizontal edge the line's letters cross, else None: past the rows of its small letters, where
+    only descenders, capitals and ascenders reach, a row steps sharply from the one on the text's side all along the
+    line except where letters cross it (a descender through a button's bottom border), in a tone none of the letters
+    have (an underline is drawn in theirs). Letters that only touch the edge do not cross it."""
+    l, t, r, b = ln.tight
+    if ln.noise > 4 or r - l < 12:
+        return None
+    il, it = ln.inner[:2]
+    ink = ln.ink[:, l - il:r - il]
+    near = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    px = ctx.rgb[it:it + len(ink), l:r].astype(np.int16)
+    own = ctx.rgb[it:it + len(ink), il:il + ln.ink.shape[1]][ln.ink].astype(np.float32)
+    tones = [ln.fill, ln.outline] if ln.fill is not None else [np.median(own, axis=0)]
+    letters = np.median(_cheb(own - ln.bg))
+    y0, y1 = (v - it for v in (ln.rows or ln.body))
+    for y, inward in [(y, -1) for y in range(y1, b - it)] + [(y, 1) for y in range(y0 - 1, t - it - 1, -1)]:
+        if not 0 <= y + inward < len(ink) or not 0 <= y - inward < len(ink) or ink[y].sum() < 2 \
+                or not (ink[y] & near[y - inward]).any() or not (ink[y - inward] & near[y]).any():
+            continue        # no letter reaches this row and the next one out
+        free = ~(near[y] | near[y + inward])
+        step = _cheb(px[y] - px[y + inward]) > EDGE_STEP
+        xs = np.flatnonzero(ink[y])
+        if free.sum() < 0.5 * (r - l) or step[free].mean() < 0.9 or not (free & step)[:xs[0]].any() \
+                or not (free & step)[xs[-1] + 1:].any():
+            continue        # no edge, or one that stops at the letters reaching it
+        rule = np.median(px[y][free], axis=0)
+        if any(np.abs(rule - tone).max() <= 24 for tone in tones) or np.abs(rule - ln.bg).max() < 0.25 * letters \
+                or (_cheb(px[y][free] - rule) <= 24).mean() < 0.8:
+            continue        # an underline in the letters' tone, a faint rule (see _covered_edge), a picture behind
+        if any(o is not ln and o.tight[1] <= it + y < o.tight[3] and min(o.tight[2], r) > max(o.tight[0], l)
+               for o in ctx.lines):
+            continue        # a neighbouring line's letters
+        return it + y
+    return None
+
+
+def _too_wide(ctx, ln):
+    """(left, right) px by which an outlined label's letters reach past both ends of the straight part of its button's
+    border, else None: a label wider than its button runs under the button's rounded or bevelled ends. The border is
+    the starkest one-colour row within half a line height above the letters, in a colour the letters do not have, with
+    a row of that colour as close below them; letters may stand closer to a cap than a tenth of their height."""
+    l, t, r, b = ln.tight
+    h = b - t
+    if ln.outline is None or h < 6 or r - l < 2 * h:
+        return None
+    il, it, ir, ib = ln.inner
+    span = max(2, int(np.ceil(0.5 * h)))
+    y0, y1 = max(0, min(it, t - span - 1)), min(ctx.h, max(ib, b + span))
+    x0, x1 = max(0, min(il, l - span)), min(ctx.w, max(ir, r + span))
+    ink = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    ink[it - y0:it - y0 + ln.ink.shape[0], il - x0:il - x0 + ln.ink.shape[1]] = ln.ink
+    free = cv2.dilate(ink, np.ones((3, 3), np.uint8))[:, l - x0:r - x0] == 0
+    px = ctx.rgb[y0:y1, x0:x1].astype(np.int16)
+    under = px[:, l - x0:r - x0]
+
+    def colour(y):
+        """The one colour the row has between the letters, else None."""
+        if free[y].sum() < 0.5 * (r - l):
+            return None
+        p = under[y][free[y]]
+        med = np.median(p, axis=0)
+        return med if (_cheb(p - med) <= 24).mean() >= 0.8 else None
+    border = None
+    for y in range(t - 1 - y0, max(-1, t - 1 - span - y0), -1):
+        c = colour(y)
+        if c is not None and _cheb(c - ln.bg) > 48 and (border is None or _cheb(c - ln.bg) > border[1]):
+            border = y, _cheb(c - ln.bg), c
+    if border is None or min(_cheb(border[2] - ln.fill), _cheb(border[2] - ln.outline)) <= 48:
+        return None         # no border above, or one in the letters' own colours that cannot be told from them
+    top, _, c = border
+    on = _cheb(px - c) <= 24
+    base = (ln.rows or ln.body)[1] - y0
+    if not any(free[y].sum() >= 0.5 * (r - l) and on[y, l - x0:r - x0][free[y]].mean() >= 0.8
+               for y in range(base, min(len(px), b - y0 + span + 1))):
+        return None         # no matching border below: a rule or a bar's edge above the text, not its button
+    row, mid = on[top], (l + r) // 2 - x0
+    if not row[mid]:
+        return None
+    gaps = np.flatnonzero(~row)
+    over = int(x0 + (gaps[gaps < mid].max() + 1 if (gaps < mid).any() else 0) - l), \
+        int(r - x0 - (gaps[gaps > mid].min() if (gaps > mid).any() else len(row)))
+    # Past a line height the border run is another button's or a tab's: the reader joined several labels.
+    return over if max(2, 0.1 * h) <= min(over) and max(over) <= h else None
+
+
+def _over_border(ctx, ln):
+    """x of a box's side border that the first or last letter of a label in the line is drawn across, else None: in
+    that column a straight border in one colour, unlike the surface under the text, the letters and their outline,
+    shows just above and below the letters and between their strokes, which cover it, and the letter reaches past it
+    (a value too wide for its field: the 5 of a cost stands on the field's left border and its foot sticks out)."""
+    l, t, r, b = ln.tight
+    h = b - t
+    il, it = ln.inner[:2]
+    if h < 6 or t < 1 or b >= ctx.h:
+        return None
+    ink = ln.ink[t - it:b - it]
+    on = np.pad(ink, ((1, 1), (0, 0)))                  # with a free row just above and below the letters
+    px = ctx.rgb[t - 1:b + 1, il:il + ink.shape[1]].astype(np.int16)
+    box = ctx.rgb[it:it + ln.ink.shape[0], il:il + ink.shape[1]]
+    colour = np.median(box[ln.ink], axis=0)
+    tones = np.array([ln.fill, ln.outline] if ln.fill is not None else [colour], np.float32)
+    rim = box[(cv2.dilate(ln.ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~ln.ink].astype(np.int16)
+    xs = np.flatnonzero(ink.any(0))
+    if not len(xs):
+        return None
+    cuts = np.flatnonzero(np.diff(xs) > max(2, round(0.2 * h)))     # gaps wider than letters are spaced
+    starts, ends = np.r_[xs[0], xs[cuts + 1]], np.r_[xs[cuts], xs[-1]] + 1
+    # The ends of the labels the line holds (the reader joins values of separate fields): words set apart by more than
+    # a space. A border lies within a quarter of the line height of that end; a letter crossed further in stands on a
+    # line of a picture (a map's coast), not on its field's border.
+    reach, apart = max(2, round(0.25 * h)), 0.5 * h
+    sides = [(a, z, a, range(a, min(z, a + reach))) for i, (a, z) in enumerate(zip(starts, ends))
+             if i == 0 or a - ends[i - 1] >= apart] + \
+            [(a, z, z, range(z - 1, max(a, z - reach) - 1, -1)) for i, (a, z) in enumerate(zip(starts, ends))
+             if i == len(ends) - 1 or starts[i + 1] - z >= apart]
+    for a, z, end, columns in sides:
+        for x in columns:
+            covered = on[1:-1, x].mean()
+            if on[0, x] or on[-1, x] or covered < 0.3 or (~on[1:-1, x]).sum() < 2:
+                continue    # the border must show above, below and between the strokes, which cover it
+            free = px[~on[:, x], x]
+            border = np.median(free, axis=0)
+            if _cheb(free - border).max() > 24 or _cheb(border - ln.bg) <= 24 or _cheb(border - colour) <= 48 \
+                    or (_cheb(rim - border) <= 24).mean() > 0.4:
+                continue    # not one straight colour, or the surface's, the letters' or their outline's (it hugs them)
+            if any(not (_cheb(px[y, max(0, x - 3):x + 4] - border) > 24).any() for y in (0, -1)):
+                continue    # an area of that colour, not a line
+            if (_cheb(px[on[:, x], x][:, None] - tones).min(1) <= 48).mean() < 0.8:
+                continue    # what covers it is not the letters: a neighbouring element in the reader's box
+            if not (ink[:, a:x] if end == a else ink[:, x + 1:z]).any():
+                continue    # the letter stops on the border: flush with it, not across it
+            above, x0 = max(3, round(0.3 * h)), max(0, il + x - 3)
+            zone = np.concatenate([ctx.rgb[max(0, t - above - 1):t - 1, x0:il + x + 4],
+                                   ctx.rgb[b + 1:b + above + 1, x0:il + x + 4]]).reshape(-1, 3)
+            if len(np.unique(zone, axis=0)) > 0.35 * len(zone):
+                continue    # a picture behind the text (a map, a scene): UI chrome has few colours
+            return il + x
+    return None
+
+
 def detect_overlap(ctx):
     out = []
     for ln in (ln for ln in ctx.lines if ln.letters >= 3 and abs(ln.angle) < 15):   # colliding lines read as a slanted one
         d = _second_baseline(ln)
+        hidden = None if d else _hidden_line(ctx, ln)
+        if hidden:
+            # The next line of a tightly set block reaches into the box as well; the reader reads it on its own.
+            zone = hidden[1]
+            d = None if any(o is not ln and min(o.tight[2], zone[2]) - max(o.tight[0], zone[0]) >= 0.7 * (zone[2] - zone[0])
+                            and min(o.tight[3], zone[3]) - max(o.tight[1], zone[1]) >= 0.5 * (zone[3] - zone[1])
+                            for o in ctx.lines) else hidden[0]
         if d:
             out.append(_candidate(ctx, "overlap", "high", 0.8, ln.tight, f"two lines of text {d} px apart are drawn "
                                   "over each other", text=ln.text, offset_px=d))
@@ -501,7 +1299,10 @@ def detect_overlap(ctx):
                                   text=ln.text, kind="covered", edge_x=at))
             continue
         # Large, sharp, high-contrast letters on a plain surface that still read as gibberish are drawn over something.
-        if ln.confidence < GARBLED and ln.letters >= 5 and ln.noise <= 4 and ln.body[1] - ln.body[0] >= 10:
+        # Figures are no words: amounts with coin icons between them read unsure because of the icons, so a line needs
+        # three letters to be judged; a word drawn over a figure ("Heat" over "87/100") still has them.
+        if ln.confidence < GARBLED and ln.letters >= 5 and ln.noise <= 4 and ln.body[1] - ln.body[0] >= 10 \
+                and sum(ch.isalpha() for ch in ln.text) >= 3:
             px = ctx.rgb[ln.inner[1]:ln.inner[3], ln.inner[0]:ln.inner[2]][ln.ink].astype(np.float32)
             far = np.abs(px - ln.bg).sum(1)
             if contrast_ratio(np.median(px[far >= np.quantile(far, 0.6)], axis=0), ln.bg) >= 3:
@@ -509,13 +1310,26 @@ def detect_overlap(ctx):
                                       f"not read as words ({ln.confidence:.0%} sure): text drawn over other text, or an "
                                       "ornamental font", text=ln.text, kind="garbled", confidence=ln.confidence))
     level = [ln for ln in ctx.lines if abs(ln.angle) < 4 and ln.letters >= 2]
+
+    def rows_of(ln):
+        """Rows of the line's letters: small letters fill only their body; capitals and digits their whole height,
+        spanned by the pieces of ink that reach into the body (dots, specks of scenery and scraps of a neighbouring
+        line in the reader's box stay out)."""
+        if ln.rows or any(ch.islower() for ch in ln.text):
+            return ln.rows or ln.letter_body
+        top, y0, y1 = ln.inner[1], ln.letter_body[0] - ln.inner[1], ln.letter_body[1] - ln.inner[1]
+        reach = [(t, t + h) for _, t, _, h, _ in _components(ln.ink)[1] if t < y1 and t + h > y0]
+        return top + min(a for a, _ in reach), top + max(b for _, b in reach)
+
+    spans = [rows_of(ln) for ln in level]
     for i, a in enumerate(level):
-        for c in level[i + 1:]:
-            rows = min(a.body[1], c.body[1]) - max(a.body[0], c.body[0])
+        for j in range(i + 1, len(level)):
+            c, ra, rc = level[j], spans[i], spans[j]
+            rows = min(ra[1], rc[1]) - max(ra[0], rc[0])
             cols = min(a.tight[2], c.tight[2]) - max(a.tight[0], c.tight[0])
-            short = min(a.body[1] - a.body[0], c.body[1] - c.body[0])
-            if rows >= 0.5 * short and (a.sure or c.sure) and cols < 0.3 * min(a.tight[2] - a.tight[0],
-                                                                                c.tight[2] - c.tight[0]):
+            narrow = cols < 0.3 * min(a.tight[2] - a.tight[0], c.tight[2] - c.tight[0])
+            beside = min(a.body[1], c.body[1]) - max(a.body[0], c.body[0])
+            if beside >= 0.5 * min(a.body[1] - a.body[0], c.body[1] - c.body[0]) and (a.sure or c.sure) and narrow:
                 for under, over in ((a, c), (c, a)):
                     at = _covered_end(ctx, under, over)
                     if at is not None:
@@ -525,22 +1339,56 @@ def detect_overlap(ctx):
                                               text=f"{under.text} / {over.text}", kind="covered",
                                               edge_x=at + ctx.region[0]))
                         break
-            if rows < max(3, 0.25 * short) or cols < 0.3 * min(a.tight[2] - a.tight[0], c.tight[2] - c.tight[0]) \
-                    or not (a.sure or c.sure):
+            short = min(ra[1] - ra[0], rc[1] - rc[0])
+            lower = any(ch.islower() for ch in a.text + c.text)
+            if rows < 0 or narrow or not (a.sure or c.sure):
                 continue
-            out.append(_candidate(ctx, "overlap", "high", 0.75, _union(a.tight, c.tight), f"two text lines are drawn "
-                                  f"over each other ({rows} px)", text=f"{a.text} / {c.text}", overlap_px=rows))
+            if rows >= max(3, (0.25 if lower else 0.2) * short):
+                out.append(_candidate(ctx, "overlap", "high", 0.75, _union(a.tight, c.tight), f"two text lines are "
+                                      f"drawn over each other ({rows} px)", text=f"{a.text} / {c.text}", overlap_px=rows))
+            else:       # leading of zero: the letters of one line stand on the tops of the next
+                out.append(_candidate(ctx, "overlap", "medium", 0.5, _union(a.tight, c.tight), "two text lines touch: no "
+                                      f"space between their letters ({rows} px overlap)", text=f"{a.text} / {c.text}",
+                                      overlap_px=rows, kind="touching"))
     for ln in ctx.text():
         l, t, r, b = ln.tight
         h = b - t
         top, bottom = max(0, t - h), min(ctx.h, b + h)
-        if r - l < 3 * h or bottom - top < 2.4 * h:
-            continue
-        x = _crossing_edge(ctx.gx[top:bottom, l + h:r - h])
+        x = _crossing_edge(ctx.gx[top:bottom, l + h:r - h]) if r - l >= 3 * h and bottom - top >= 2.4 * h else None
         if x is not None:
             at = l + h + x + ctx.region[0]
             out.append(_candidate(ctx, "overlap", "medium", 0.5, ln.tight, f"an element edge at x={at} runs straight "
                                   "through this text", text=ln.text, edge_x=at))
+            continue
+        x = _covered_edge(ctx, ln)
+        if x is not None:
+            at = x + ctx.region[0]
+            out.append(_candidate(ctx, "overlap", "medium", 0.55, ln.tight, f"text is drawn over an element edge at "
+                                  f"x={at}: the edge runs on above and below the line and the letters cover it",
+                                  text=ln.text, edge_x=at, kind="over_edge"))
+            continue
+        y, over = _covered_rule(ctx, ln), _too_wide(ctx, ln)
+        if y is not None:
+            at, h = y + ctx.region[1], ln.tight[3] - ln.tight[1]
+            # Descenders through a bar's border are a common pixel-font habit; a label that also meets its button's
+            # caps at both ends does not fit its button.
+            full = over is not None or max(_end_run(ctx, ln, "left"), _end_run(ctx, ln, "right")) <= 0.3 * h
+            out.append(_candidate(ctx, "overlap", "medium" if full else "low", 0.55 if full else 0.3, ln.tight,
+                                  ("the label does not fit its button: it meets the button's ends with no room and its "
+                                   f"letters cross the edge at y={at}") if full else
+                                  f"letters cross an element edge at y={at} that runs on along the line",
+                                  text=ln.text, edge_y=at, kind="over_edge"))
+        elif over is not None:
+            out.append(_candidate(ctx, "overlap", "medium", 0.55, ln.tight, "the label does not fit its button: its "
+                                  f"letters reach {over[0]} and {over[1]} px past the straight part of the button's "
+                                  "border, under its rounded ends", text=ln.text, overhang_px=list(over),
+                                  kind="too_wide"))
+        elif (x := _over_border(ctx, ln)) is not None:
+            at = x + ctx.region[0]
+            out.append(_candidate(ctx, "overlap", "medium", 0.5, ln.tight, f"a letter is drawn across a border at "
+                                  f"x={at}: the border shows between its strokes and the letter reaches past it, so "
+                                  "the text is wider than its box or set over its edge", text=ln.text, edge_x=at,
+                                  kind="over_border"))
     return out
 
 
@@ -552,7 +1400,7 @@ def _letters_on_plain(px):
     nothing = px[:0, 0]
     rows = np.median(px, axis=1)
     rows = np.median(np.stack([np.roll(rows, n, 0) for n in (-2, -1, 0, 1, 2)]), axis=0) if len(rows) >= 9 else rows
-    far = np.abs(px.astype(np.float32) - rows[:, None]).max(-1).clip(0, 255).astype(np.uint8)
+    far = _cheb(px.astype(np.float32) - rows[:, None]).clip(0, 255).astype(np.uint8)
     ink = far > max(8, cv2.threshold(far, 0, 255, cv2.THRESH_OTSU)[0])
     paper = far <= 8
     return (px[ink], px[paper]) if 0.05 < ink.mean() < 0.45 and paper.mean() > 0.4 else (nothing, nothing)
@@ -560,7 +1408,13 @@ def _letters_on_plain(px):
 
 def line_contrast(ctx, ln):
     """(ratio, window box, ink colour, background colour) where the line is hardest to read: in each window the ink's
-    core against the pixels 1-3 px around it, so a dark outline or a shadow counts as the background it provides."""
+    core against the pixels 1-3 px around it, so a dark outline or a shadow counts as the background it provides.
+    Outlined letters read by their fill against the outline, or by the outline against the surface."""
+    if ln.outline is not None:
+        ratio = float(contrast_ratio(ln.fill, ln.outline))
+        if ratio >= contrast_ratio(ln.outline, ln.bg):
+            return ratio, list(ln.tight), ln.fill, ln.outline
+        return float(contrast_ratio(ln.outline, ln.bg)), list(ln.tight), ln.outline, ln.bg
     l, t, r, b = ln.inner
     out = ln.edges     # what lies past a container edge is not behind the text
     x0, y0 = max(out.get("left", 0), l - 3), max(out.get("top", 0), t - 3)
@@ -577,7 +1431,7 @@ def line_contrast(ctx, ln):
     h, w = b - t, x1 - x0
     win = max(12, 2 * h)
     worst = None
-    on_paper = np.abs(rgb.astype(np.int16) - ln.bg.astype(np.int16)).max(-1) <= 24
+    on_paper = _cheb(rgb.astype(np.int16) - ln.bg.astype(np.int16)) <= 24
     windows = [slice(a, min(w, a + win)) for a in range(0, max(1, w - win // 2), max(6, h))]
     # One background and one ink threshold cannot describe a line that runs on over a surface of another colour.
     split = any(on_paper[:, z].mean() < 0.15 for z in windows)
@@ -682,6 +1536,60 @@ def detect_alignment(ctx):
                 out.append(_candidate(ctx, "alignment", "medium", 0.5 + min(0.4, abs(gap - med) / max(med, 1)),
                                       _union(g[odd[0]], g[odd[0] + 1]), f"{name} gap of {gap} px between repeated "
                                       f"elements where the others use {med:.0f} px", gap_px=int(gap), median_gap_px=med))
+    return out + _early_breaks(ctx)
+
+
+def _paragraphs(lines):
+    """Runs of three or more upright lines that share a left edge and stand one line pitch apart, top to bottom."""
+    out = []
+    for ln in sorted((ln for ln in lines if abs(ln.angle) < 4 and len(ln.text.strip()) >= 2), key=lambda ln: ln.box[1]):
+        h = ln.box[3] - ln.box[1]
+        for blk in out:
+            last = blk[-1]
+            lh = last.box[3] - last.box[1]
+            if abs(ln.box[0] - blk[0].box[0]) <= 4 and abs(h - lh) <= 4 and 0.6 * lh <= ln.box[1] - last.box[1] <= 1.4 * lh:
+                blk.append(ln)
+                break
+        else:
+            out.append([ln])
+    return [blk for blk in out if len(blk) >= 3]
+
+
+SENTENCE_END = tuple('.!?:;"”)]…')
+
+
+def _early_breaks(ctx):
+    """Paragraphs that break lines early: in a run of lines that share a left edge, stand one pitch apart and mostly
+    fill one width, a line stops mid-sentence though the next line, going on in lower case, starts with a word that
+    would have fit after it. Text hard-wrapped at one width and wrapped again at a narrower one leaves such stubs
+    ("disappear," between two full lines of a help window). A log's records end in figures or open alike."""
+    out = []
+    for blk in _paragraphs(ctx.lines):
+        width = max(ln.box[2] - ln.box[0] for ln in blk)
+        if sum(ln.box[2] - ln.box[0] >= 0.75 * width for ln in blk[:-1]) < 0.5 * (len(blk) - 1):
+            continue    # short entries of a log or a list, not a paragraph
+        stubs = []
+        for cur, nxt in zip(blk, blk[1:]):
+            text, follow = cur.text.rstrip(), nxt.text.lstrip()
+            if not text or not follow or text.endswith(SENTENCE_END) or text[-1].isdigit() \
+                    or not (follow[0].islower() or follow[0] in "+-" and follow[1:2].isdigit()):
+                continue    # a sentence's end, a record that ends in a figure, or a new item or sentence
+            word = follow.split()[0]
+            if word.lower() == text.split()[0].lower() and any(ch.isdigit() for ch in text):
+                continue    # records of one kind, each on its own line
+            w = cur.box[2] - cur.box[0]
+            if w + w / len(text) * (1 + len(word)) <= 0.97 * width:
+                stubs.append((cur, word))
+        if stubs:
+            box = blk[0].box
+            for ln in blk[1:]:
+                box = _union(box, ln.box)
+            cur, word = stubs[0]
+            out.append(_candidate(ctx, "alignment", "medium" if len(stubs) >= 2 else "low", 0.5 + 0.1 * min(4, len(stubs)),
+                                  box, f"a paragraph breaks {len(stubs)} line(s) early: \"{cur.text.strip()}\" stops "
+                                  f"mid-sentence though \"{word}\" would fit after it; the text was wrapped at another "
+                                  "width and wrapped again", text=cur.text, kind="early_break",
+                                  stubs=[ln.text.strip() for ln, _ in stubs]))
     return out
 
 
@@ -727,17 +1635,28 @@ def _seams(ctx):
         l, t, r, b = ln.box
         quiet[max(0, t - 4):b + 4, max(0, l - 4):r + 4] = True
     for vertical in (True, False):
-        g = (ctx.gray if vertical else ctx.gray.T).astype(np.float32)
+        g = np.ascontiguousarray(ctx.gray if vertical else ctx.gray.T, dtype=np.float32)
         H, W = g.shape
         if W < 24 or H < 64:
             continue
         step = np.zeros_like(g)
-        step[:, 1:] = g[:, 1:] - g[:, :-1]
+        np.subtract(g[:, 1:], g[:, :-1], out=step[:, 1:])
         D = np.abs(step)
-        left, right = cv2.blur(np.roll(D, 4, 1), (3, 25)), cv2.blur(np.roll(D, -4, 1), (3, 25))
+        # Box sums of whole levels are exact: one blur, shifted 4 px each way, is the roughness on either side (the
+        # wrapped columns fall in the 10 px margin cleared below).
+        rough = cv2.blur(D, (3, 25))
+        left, right = np.roll(rough, 4, 1), np.roll(rough, -4, 1)
         sign = np.abs(cv2.blur(step, (1, 25)))
-        cond = (sign > 2 * np.minimum(left, right) + 4) & (sign > np.maximum(left, right) + 4) \
-            & (sign > 0.7 * cv2.blur(D, (1, 25)))
+        lo = np.minimum(left, right)
+        lo *= 2
+        lo += 4
+        hi = np.maximum(left, right, out=left)
+        hi += 4
+        mean = cv2.blur(D, (1, 25))
+        mean *= 0.7
+        cond = sign > lo
+        cond &= sign > hi
+        cond &= sign > mean
         cond[:, :10] = cond[:, -10:] = False
         cond &= ~(quiet if vertical else quiet.T)
         cond = cv2.morphologyEx(cond.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((31, 1), np.uint8))
@@ -959,7 +1878,7 @@ def run(image, region, tiles=(), checks=None, image_size=None, control=True, lin
     tiny, no_text = min(w, h) < 8, None
     if lines is None:
         lines = []
-        if not tiny and {*TEXT_CHECKS, "triage"} & set(checks):
+        if not tiny and set(READS_TEXT) & set(checks):
             from .reader import Unavailable
             try:
                 lines = read_lines(image, region)
@@ -1012,11 +1931,12 @@ CLUSTER_SIDE = 480
 
 
 def _dedupe(cands):
-    """One finding per problem area: near neighbours of the same check, kind and severity class merge."""
+    """One finding per problem area: near neighbours of the same check, kind and severity class merge. Cuts on
+    different sides stay apart: a line cut at its bottom too must not hide behind its neighbours' left-end cuts."""
     out = []
     for cd in sorted(cands, key=lambda cd: (SEVERITIES.index(cd["severity"]), -cd["score"])):
-        b = cd["box"]
-        kind = (cd["check"], cd["severity"] == "low", (cd.get("evidence") or {}).get("kind"))
+        b, ev = cd["box"], cd.get("evidence") or {}
+        kind = (cd["check"], cd["severity"] == "low", ev.get("kind"), tuple(ev.get("sides") or ()))
         for o, okind in out:
             ob = o["box"]
             u = _union(ob, b)

@@ -7,10 +7,12 @@ import functools
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")     # NumPy and SciPy each reserve ~350 MB for threads never used here
@@ -120,6 +122,34 @@ def idle_exit_seconds(environ=os.environ):
 
 
 REST_AFTER = 60       # seconds without a call before the text model's memory is given back
+COMMIT_CHECK_EVERY = 3.0      # seconds between reads of the repo's current commit
+COMMIT_EXIT_GRACE = 5.0       # seconds a call must have been over before a new commit restarts the server
+CHECKOUT = Path(__file__).resolve().parents[2]    # a source checkout: <repo>/src/vision_lens/server.py
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def current_commit(root):
+    """The commit checked out in root/.git (40 hex), read from files without a subprocess; None when there is no
+    .git folder (a pip install), or the files cannot be read right now (a ref mid-write during a commit)."""
+    git = Path(root) / ".git"
+    try:
+        head = (git / "HEAD").read_text(encoding="ascii").strip()
+        if not head.startswith("ref: "):
+            return head if COMMIT_RE.fullmatch(head) else None
+        ref = head[5:].strip()
+        try:
+            loose = (git / ref).read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            loose = ""
+        if COMMIT_RE.fullmatch(loose):
+            return loose
+        for line in (git / "packed-refs").read_text(encoding="ascii").splitlines():
+            sha, _, name = line.partition(" ")
+            if name.strip() == ref and COMMIT_RE.fullmatch(sha):
+                return sha
+    except (OSError, UnicodeDecodeError):
+        pass
+    return None
 
 
 class IdleExit:
@@ -129,10 +159,21 @@ class IdleExit:
     open was once measured holding 105 idle Vision Lens servers (7.7 GB). Behind a lazy-start proxy an exit only
     returns the proxy to idle and the next call starts a fresh server; session ledgers are on disk (state_folder), so
     an open session continues there. Run directly by a client, the client sees the server go.
+
+    The same watcher also exits after a new commit lands in the source checkout it runs from (commit_fn returns the
+    current one; None means unknown or no .git, as in a pip install, and never exits), so a session that keeps
+    calling within `seconds` does not keep running old code: a lazy-start proxy restarts the server on the new code.
+    It waits until no call is in progress and the last one ended `grace` seconds ago, because end() runs before the
+    SDK writes the reply to stdout. Turning the idle exit off (seconds <= 0) starts no watcher, so it turns the
+    commit exit off too.
     """
 
-    def __init__(self, seconds, exit_fn=os._exit, clock=time.monotonic, rest_fn=lambda: None, rest_after=REST_AFTER):
+    def __init__(self, seconds, exit_fn=os._exit, clock=time.monotonic, rest_fn=lambda: None, rest_after=REST_AFTER,
+                 commit_fn=lambda: current_commit(CHECKOUT), grace=COMMIT_EXIT_GRACE, commit_every=COMMIT_CHECK_EVERY):
         self.seconds = seconds
+        self._commit, self._grace, self._commit_every = commit_fn, grace, commit_every
+        self._started_on = commit_fn()
+        self._next_commit_check = clock() + commit_every
         self._rest, self._rest_after = rest_fn, rest_after
         self._exit = exit_fn
         self._clock = clock
@@ -169,18 +210,37 @@ class IdleExit:
         thread.start()
         return thread
 
+    def code_changed(self):
+        """The new commit when the repo moved off the one this server started on and the server is quiet, else None."""
+        if self._started_on is None or self._clock() < self._next_commit_check:
+            return None
+        self._next_commit_check = self._clock() + self._commit_every
+        now = self._commit()
+        if now is None or now == self._started_on or self.busy or self.quiet() < self._grace:
+            return None
+        return now
+
+    def tick(self, resting):
+        """One watcher step; returns the new `resting` flag, or None once the process is told to exit."""
+        quiet = self.quiet()
+        if quiet >= self._rest_after and not resting:
+            self._rest()
+        if self.due():
+            audit("idle_exit", None, idle_seconds=self.seconds)
+            self._exit(0)
+            return None
+        new_commit = self.code_changed()
+        if new_commit:
+            audit("code_changed_exit", None, started=self._started_on, now=new_commit)
+            self._exit(0)
+            return None
+        return quiet >= self._rest_after
+
     def _watch(self):
-        step, resting = max(0.05, min(10.0, self.seconds / 4)), False
-        while True:
+        step, resting = max(0.05, min(10.0, self.seconds / 4, self._commit_every)), False
+        while resting is not None:
             time.sleep(step)
-            quiet = self.quiet()
-            if quiet >= self._rest_after and not resting:
-                self._rest()
-            resting = quiet >= self._rest_after
-            if self.due():
-                audit("idle_exit", None, idle_seconds=self.seconds)
-                self._exit(0)
-                return
+            resting = self.tick(resting)
 
 
 def rest():
