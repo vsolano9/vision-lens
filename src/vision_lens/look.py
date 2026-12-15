@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from . import grid as gridlines
 from . import locate, video
 from . import scan as detectors
 from . import workbench as wb
@@ -377,10 +378,10 @@ def _coordinates(view):
     return f"source = {f'({left}, {top}) + ' if left or top else ''}pixel " + (f"/ {z:g}" if z > 1 else f"x {1 / z:.4g}")
 
 
-def _targets(s, boxes, detail, room):
+def _targets(s, boxes, detail, room, cells=()):
     """(views to deliver, a hint when native pixels are still missing)."""
     if boxes:
-        return [{"box": b} for b in boxes], None
+        return [{"box": b} for b in boxes[:len(boxes) - len(cells)]] + [{"cells": c} for c in cells], None
     size = (s.source["width"], s.source["height"])
     scale = wb.choose_scale(*size, 0, 0, None, s.consumer)[0]
     if scale >= 1 or detail == "overview":
@@ -410,11 +411,52 @@ def _locate(bench, sid, find):
         any(not boxes for _, boxes in answers)
 
 
-def _one(bench, ref, question, boxes, find, checks, detail, limit, consumer, open_args, room, byte_room):
+def _label(target):
+    """How a view to deliver is named in the reply."""
+    return str(target["box"]) if "box" in target else f"cells {target['cells']}" if "cells" in target \
+        else "the whole picture"
+
+
+def _grid(bench, s, spec, cells):
+    """(grid drawn or None, grid the cells name, [(cell name, core box, zoom box)], why no grid is drawn or None).
+    A grid this image cannot take is left out with its reason, unless cells depend on it."""
+    size = (s.source["width"], s.source["height"])
+    try:
+        drawn, left_out = gridlines.parse(spec, size), None
+    except ValueError as exc:
+        if cells:
+            raise
+        drawn, left_out = None, str(exc)
+    named = bench.cell_grid(s, drawn) if cells else None
+    zooms = []
+    for ref in cells or ():
+        core, zoom = gridlines.resolve(named, ref, size)    # first: it explains a missing grid
+        zooms.append((gridlines.name(named, ref), core, zoom))
+    return drawn, named, zooms, left_out
+
+
+def _grid_scale(s, targets):
+    """The scale the gridded whole picture will have: that of the clean whole picture when one is delivered."""
+    size = (s.source["width"], s.source["height"])
+    whole = next((t for t in targets if "box" not in t and "cells" not in t), {})
+    return whole, wb.choose_scale(*size, 0, 0, whole.get("zoom"), s.consumer)[0]
+
+
+def _one(bench, ref, question, boxes, find, checks, detail, limit, consumer, open_args, room, byte_room, profile,
+         grid=None, cells=None):
     """(session id, blocks) for one picture, at most `room` image blocks of `byte_room` bytes together."""
     sid = ref if ref in bench.sessions else bench.resolve(ref, consumer=consumer, goal=question, **open_args)
-    s = bench.get(sid)
+    s = bench.review(sid, question, profile, detail == "full")
     rows, pictures, shown = [_heading(s)], [], []
+    drawn, named, zooms, left_out = _grid(bench, s, grid, cells)
+    if zooms:
+        boxes = [*(boxes or []), *(zoom for _, _, zoom in zooms)]
+    if s.profile in wb.UI_PROFILES:
+        rows.append(f"{s.profile} review: supply question, checklist_results for {s.checklist}, and ui_evidence "
+                    "with native view ids (at least one magnified, use boxes). Include reasons for n/a. "
+                    + " | ".join(f"{k}: {v}" for k, v in wb.UI_CHECKS.items()))
+    elif s.full_review and not s.profile:
+        rows.append("Full receipt needs a question. UI unreviewed: use profile='ui' or 'world-hud' on this session.")
     located, matches, unread, lost = [], [], False, False
     words, assets = find
     if words:
@@ -438,27 +480,59 @@ def _one(bench, ref, question, boxes, find, checks, detail, limit, consumer, ope
     # A box view already shows its findings enlarged; a whole picture rarely does.
     unjudged = [c for c in strong if c["id"] not in s.verdicts] if not boxes else []
     places = room - bool(unjudged) - bool(matches)
-    targets, hint = _targets(s, boxes, detail, places) if boxes or whole else ([], None)
+    targets, hint = _targets(s, boxes, detail, places, [n for n, _, _ in zooms]) if boxes or whole else ([], None)
+    # The gridded picture comes beside a clean one, never instead of it: only in a place the clean ones leave free.
+    gridded = drawn is not None and 0 < len(targets) < places
+    if drawn is not None and not gridded:
+        left_out = ("it comes only beside a clean picture, and this reply has none" if not targets else
+                    "no room beside the clean pictures") + f"; lens_view(session, grid='{drawn.spec}') shows it"
+    if gridded:
+        whole_target, scale = _grid_scale(s, targets)
+        try:
+            gridlines.check_spacing(drawn, scale)
+        except ValueError as exc:
+            gridded, left_out = False, str(exc)
     # Every picture gets an even share of the bytes still free; what a lossless one leaves goes to the next.
-    spare, due, dropped = byte_room, len(targets[:places]) + bool(matches) + bool(unjudged), []
+    spare, due, dropped = byte_room, len(targets[:places]) + bool(matches) + bool(unjudged) + gridded, []
 
     def share():
         return spare // max(1, due)
 
+    clean, delivered = [], set()
     for target in targets[:places]:
         try:
-            _, meta, data, fmt = bench.view(sid, ruler=False, byte_limit=share(), **target)
+            _, meta, data, fmt = bench.view(sid, ruler=False, byte_limit=share(), **target,
+                                            **({"named": named} if "cells" in target else {}))
         except wb.OverBudget as exc:
             due -= 1
-            dropped.append(f"{target['box'] if 'box' in target else 'the whole picture'} ({exc})")
+            dropped.append(f"{_label(target)} ({exc})")
             continue
         spare, due = spare - len(data), due - 1
+        clean.append(meta["id"])
+        delivered.add(meta.get("cells"))
         z = min(meta["scale_xy"])
-        what = "whole picture" if meta["kind"] == "overview" else \
-            f"{'box' if boxes else 'part'} {meta['box']}"
+        what = "whole picture" if meta["kind"] == "overview" else f"cells {meta['cells']} {meta['box']}" \
+            if meta.get("cells") else f"{'box' if boxes else 'part'} {meta['box']}"
         shown.append(f"{meta['id']} {what} at {z:.3g}x{'' if z >= 1 else ', below native'} ({_coordinates(meta)})"
                      + ("" if meta["lossless"] else ", JPEG to fit the reply: not a native view"))
         pictures.append(picture(data, fmt))
+    if gridded:
+        due -= 1
+        beside = next((m.split(" ", 1)[0] for m in shown if " whole picture " in m), clean[0] if clean else None)
+        try:
+            if beside is None:
+                raise ValueError("its clean picture was not delivered, and a gridded one never comes in its place")
+            _, meta, data, fmt = bench.view(sid, ruler=False, byte_limit=spare // (due + 1), grid=grid, **whole_target)
+        except ValueError as exc:             # over its byte share, or lines a rounding closer than the check allowed
+            gridded, left_out = False, str(exc)
+        else:
+            spare -= len(data)
+            shown.append(f"{meta['id']} the whole picture with grid {meta['grid_drawn']} at {min(meta['scale_xy']):.3g}x "
+                         f"({_coordinates(meta)}; an aid: its lines and tags cover pixels, so judge pixels on {beside})"
+                         + (f"; tags left out where they did not fit: {', '.join(meta['grid_untagged'])}"
+                            + (f" and {meta['grid_untagged_more']} more" if meta.get("grid_untagged_more") else "")
+                            if meta["grid_untagged"] else ""))
+            pictures.append(picture(data, fmt))
     if matches:
         data, fmt, ids, left = magnified_sheet(bench, sid, matches, "match", lambda m, _: m["name"], (170, 130), 60,
                                                byte_limit=share())
@@ -479,11 +553,19 @@ def _one(bench, ref, question, boxes, find, checks, detail, limit, consumer, ope
     if s.verdicts:
         found.append("Judged earlier: " + ", ".join(f"{c} {v['verdict']}" for c, v in s.verdicts.items()))
     if len(targets) > places:
-        found.append("Not delivered for lack of room (pass them as boxes): " + ", ".join(
-            str(t["box"]) for t in targets[places:]))
+        found.append("Not delivered for lack of room (pass them in another call): " + ", ".join(
+            map(_label, targets[places:])))
     if dropped:
         found.append("Not delivered: " + "; ".join(dropped))
     rows.append("Pictures below: " + "; ".join(shown))
+    if drawn is not None:
+        rows.append(gridlines.describe(drawn) + ("" if gridded else f" Not drawn: {left_out}."))
+        if drawn.cells:
+            bench.keep_grid(sid, drawn)       # its cells were named in the text, so later cell names resolve on it
+    elif left_out:
+        rows.append(f"GRID not drawn: {left_out}")
+    rows += [f"CELL {n} = {core}, " + (f"shown with its margin as {zoom}" if n in delivered else "not delivered")
+             for n, core, zoom in zooms]
     rows += located + ([hint] if hint else []) + found
     if limit:
         try:
@@ -526,9 +608,10 @@ def _jobs(bench, images, times, page, high_bit):
 
 
 def look(bench, images, question="", boxes=None, find=None, times=None, page=None, checks=None, detail="auto",
-         text_lines=TEXT_LINES, consumer="strict", high_bit="reduce", like=None):
+         text_lines=TEXT_LINES, consumer="strict", high_bit="reduce", like=None, profile=None, grid=None, cells=None):
     """Content blocks for one or more pictures (paths, session ids or videos). `like` boxes things in the first picture
-    to find every copy of, as `find` does for asset pictures."""
+    to find every copy of, as `find` does for asset pictures. `grid` adds the whole picture with a grid drawn in place
+    (grid.py) beside the clean one; `cells` zooms on grid cells by name, like boxes."""
     images = [images] if isinstance(images, str) else images
     if not images:
         raise ValueError("pass at least one absolute image path")
@@ -536,9 +619,15 @@ def look(bench, images, question="", boxes=None, find=None, times=None, page=Non
         raise ValueError("detail must be auto, overview or full")
     if checks:
         detectors.normalize_checks(checks)
+    if cells is not None and (isinstance(cells, str) or not all(isinstance(c, str) for c in cells)):
+        raise ValueError("cells must be a list of cell names such as ['B2', 'C3:D4']")
+    if grid is not None:
+        gridlines.read(grid)      # a spec no picture could take fails the call; one a picture is too small for, not
     jobs = _jobs(bench, images, times, page, high_bit)
-    if boxes and len(boxes) * len(jobs) > MAX_PICTURES:
-        raise ValueError(f"{len(boxes)} boxes in {len(jobs)} picture(s) is more than {MAX_PICTURES} crops; split the call")
+    zooms = len(boxes or []) + len(cells or [])
+    if zooms * len(jobs) > MAX_PICTURES:
+        raise ValueError(f"{zooms} boxes and cells in {len(jobs)} picture(s) is more than {MAX_PICTURES} crops; split "
+                         "the call")
     words, assets = wanted(find)
     if like:
         assets = examples(bench, jobs[0], like, consumer, question) + assets
@@ -551,7 +640,7 @@ def look(bench, images, question="", boxes=None, find=None, times=None, page=Non
         byte_room = (wb.MAX_REPLY_BYTES - sum(len(b["data"]) for b in blocks if b["type"] == "image")) // (len(jobs) - n)
         try:
             sid, part = _one(bench, ref, question, boxes, find, checks, detail, text_lines, consumer, open_args, room,
-                             byte_room)
+                             byte_room, profile, grid, cells)
         except ValueError as exc:
             if len(jobs) == 1:
                 raise

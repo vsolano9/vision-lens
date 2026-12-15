@@ -205,7 +205,7 @@ def test_invalid_inputs_rejected_with_actionable_messages(source):
             b.view(sid, zoom=zoom)
     with pytest.raises(ValueError, match="r0c0"):
         b.view(sid, tile_id="absent")
-    with pytest.raises(ValueError, match="not both"):
+    with pytest.raises(ValueError, match="one of tile_id, box or cells"):
         b.view(sid, tile_id="r0c0", box=[0, 0, 2, 2])
     with pytest.raises(ValueError, match="enhance"):
         b.view(sid, enhance="sharpen")
@@ -2447,7 +2447,8 @@ def test_legacy_blobs_region_intersects_and_long_output_names(tmp_path, capsys):
         out = Path("\\\\?\\" + str(tmp_path.resolve())) / ("a" * 236 + ".png")
         Image.new("RGB", (2, 2), "red").save(out)  # a legal destination name
         lens.main(["crop", str(src), "0", "0", "2", "2", "-o", str(out)])
-        assert Image.open(out).size != (2, 2)
+        with Image.open(out) as written:
+            assert written.size != (2, 2)
 
 
 def test_legacy_publication_reports_an_output_it_cannot_restore(tmp_path, monkeypatch):

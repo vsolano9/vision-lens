@@ -68,6 +68,62 @@ Evidence:
   - Two headers side by side at two heights were called lines drawn over each other. Fixed.
   - Plain digits sitting on their field's bottom border were called cut. Listed under Known misses.
 
+## Grids, 0.3.0
+
+`grid.py` draws an opt-in grid in place on a copy of the picture (no margin, so `content_box` stays at the origin and
+the printed mapping is unchanged). `cells=` zooms on cells by name.
+
+**Invariants, `tests/test_grid.py`.**
+- A grid moves no pixel: the only differences from the clean view are on line columns and rows and under tag chips.
+- Lines keep a contrast of at least 85 on at least 45% of their pixels on black, white, grey, yellow and blue.
+- Tags never touch each other or a line.
+- Gridded views are never `detail_eligible`, never count for coverage and are refused as `ui_evidence`. The UI gate
+  still passes on the clean views plus a cell zoom.
+- A cell zoom equals the source crop byte for byte.
+- A grid too dense for the delivered scale is refused before any view is booked, with a step or cell count that draws.
+- `lens_look` gives the grid only a place the clean views leave free, and only after one of them was delivered. A grid
+  the picture is too small for leaves that picture's look intact.
+- A grid that was not drawn is not kept unless its cells were named.
+- MCP refuses `true`, `false` and `100.0` as grids.
+- The cell grid survives a restart, and EXIF orientation 6 resolves cells on the displayed picture.
+- On 4K the grid view matches the clean overview's scale; the MCP schema and the CLI flags pass the same values.
+
+Receipts closed COMPLETE showed every case legible with nothing shifted: a bright game HUD at 5x3, a white 3D render at
+6x3, a 100 px step grid on a game UI, a near-black frame at 6x3 (a line on the frame's own cyan divider stays visible as
+dashes), a clean B2 zoom of that frame and a gridded zoom of a mid-tone render.
+
+**Grounding A/B, `bench/grounding.py`.** Fresh agents had to box 8 small emoji glyphs (16-28 px) pasted into each of
+4 real screenshots, test split, 32 glyphs per arm. They worked only through `vision-lens look` and opened no pictures
+any other way. Two arms had box zooms only (a, a2) and two also had `--grid` and `--cell` (b, b2).
+
+| Round | Pictures, consumer | a | a2 | b (grid) | b2 (grid) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1280x720 to 1920x1080, claude-5 | 32/32, 0.0 px, 9 calls | 32/32, 0.0 px, 8 | 32/32, 0.1 px, 8 | 32/32, 0.1 px, 8 |
+| 2 | 2560x1440 to 3840x2160, strict | 32/32, 0.0 px, 9 | 32/32, 0.0 px, 8 | 32/32, 0.1 px, 9 | 32/32, 0.0 px, 10 |
+
+Each cell gives glyphs placed, then mean centre error, then look calls. The grid gave no measured accuracy uplift: both
+rounds hit the ceiling. Grid agents drew one grid per run and never used `--cell`. On 4K every agent found the glyphs in
+the native parts of `--detail full` and set edges from batched box zooms, whose printed mapping already makes source
+coordinates exact. Grids therefore stay opt-in and the default call is unchanged: they are for naming regions in
+conversation and receipts ("C3"), for zooming on a named cell without arithmetic, and for checking alignment against a
+step grid.
+
+## UI review gate, 0.3.0
+
+A full look on a game window once closed COMPLETE with an empty question, an optional checklist and no finding on the
+crops, although the window's lock icon was drawn at 24x24 for 16x15 art, its tab housing's fixed centre was stretched
+and the window sat 2 px under a clock. Coverage was right; approval was never asked. Since 0.3.0 the `ui` and `world-hud` profiles add four
+checks (sprites, containment, siblings, clearance), a full review needs a question, each UI check needs `ui_evidence`
+citing a delivered native view, at least one applicable check must cite a magnified view, and `ui_gate` reports
+PASS, BLOCKED or UNREVIEWED apart from coverage. `tests/test_look.py` replays that flow over stdio on synthetic windows
+and a synthetic HUD: no question leaves the gate UNREVIEWED; shallow notes, repeated or boilerplate evidence and
+gridded views are refused; the clean windows PASS and the crowded tracker is BLOCKED. Evidence survives a restart.
+
+`vision-lens ui-layout` checks what a screenshot cannot show: source sprite sizes, slice centres, parents and HUD
+distances from resolved layout geometry. `tests/test_ui_layout.py` covers the same crowded tracker (five unsliced axes
+off native size, three resized fixed centres, one overhang, one 2 px HUD gap, one tab style mismatch), a 5x divider
+stretch at an integer ratio, a clean window and invalid input.
+
 ## A full inspection through stdio
 
 The same 20 real images, machine about half loaded by other work, two runs each (second run shown).

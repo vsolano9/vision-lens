@@ -31,6 +31,7 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFont, ImageMath, ImageOps, UnidentifiedImageError
 
+from . import grid as gridlines
 from . import video
 
 MAX_PIXELS = 20_000_000
@@ -2533,8 +2534,10 @@ def draw_marks(canvas, region, content, scale_x, scale_y, marks):
     return outside, untagged
 
 
-def render(image, region, zoom=None, enhance="none", background="checker", marks=(), ruler=True, consumer="strict"):
-    """One delivered image plus its exact source mapping. Pixels inside content_box are the only image pixels."""
+def render(image, region, zoom=None, enhance="none", background="checker", marks=(), ruler=True, consumer="strict",
+           grid=None):
+    """One delivered image plus its exact source mapping. Pixels inside content_box are the only image pixels; a
+    grid is drawn over them in place (grid.py), never beside them."""
     cw, ch = region[2] - region[0], region[3] - region[1]
     lm, tm = ruler_margins(region) if ruler else (0, 0)
     scale, note = choose_scale(cw, ch, lm, tm, zoom, consumer)
@@ -2549,11 +2552,12 @@ def render(image, region, zoom=None, enhance="none", background="checker", marks
     canvas.paste(content, (lm, tm))
     box = [lm, tm, lm + out_w, tm + out_h]
     sx, sy = out_w / cw, out_h / ch
+    grid_untagged = gridlines.draw(canvas, region, box, grid, label_font()) if grid else []
     if ruler:
         draw_rulers(canvas, region, box, sx, sy)
     outside, untagged = draw_marks(canvas, region, box, sx, sy, marks) if marks else ([], [])
     return canvas, {"content_box": box, "scale_xy": [sx, sy], "zoom_note": note, "highlights_outside_view": outside,
-                    "highlights_untagged": untagged}
+                    "highlights_untagged": untagged, "grid_untagged": grid_untagged}
 
 
 def view_to_source(vbox, receipt):
@@ -2948,11 +2952,13 @@ class Session:
     profile: str | None = None
     checklist: list = field(default_factory=list)
     checklist_results: dict = field(default_factory=dict)
+    full_review: bool = False
     candidates: dict = field(default_factory=dict)  # registered (high/medium) scan candidates by id
     scans: list = field(default_factory=list)
     note_log: list = field(default_factory=list)    # (note sequence number, view id)
     results: dict = field(default_factory=dict)     # whole-image scan results by check list, reused by later looks
     verdicts: dict = field(default_factory=dict)    # candidate id -> {"verdict", "reason"}
+    grid: dict | None = None                        # the last cell grid shown or named: cell names resolve on it
     stamp: int = 0                                  # mtime of the stored ledger this copy was read from
 
 
@@ -2960,12 +2966,19 @@ VERDICTS = ("real", "false", "unsure")
 LEDGER_DAYS = 7
 
 
+UI_CHECKS = {
+    "sprites": "sprite sharpness, proportions, unsliced stretch and seams versus source",
+    "containment": "controls inside title bar, frame and end caps",
+    "siblings": "matching tab bevels, labels, wrap and inactive states",
+    "clearance": "nearest HUD/window gap in context (6 px minimum unless specified)",
+}
+UI_PROFILES = ("ui", "world-hud")
 PROFILES = {
     "ui": ["text clipping or truncation", "overlapping text or elements", "text contrast", "alignment and spacing",
-           "blank or missing content"],
+           "blank or missing content", *UI_CHECKS],
     "world-hud": ["HUD text contrast over the scene", "HUD clipped at screen edges",
                   "HUD overlapping the world or other HUD", "render artifacts (magenta, seams, z-fighting)",
-                  "blank or missing regions"],
+                  "blank or missing regions", *UI_CHECKS],
     "3d-asset": ["silhouette and proportions", "texture seams or stretching", "z-fighting or shading artifacts",
                  "missing or magenta textures", "floating, intersecting or cut geometry"],
     "motion-frame": ["pops versus neighbouring frames", "interpenetration or clipping", "render artifacts",
@@ -2986,6 +2999,38 @@ def is_boilerplate(observation):
     """Only filler words ("Looks good, no issues"), or a note with no word at all (a lone check mark, 25 dots)."""
     words = re.findall(r"[^\W_]+(?:'[^\W_]+)?", observation.strip().lower())
     return not words or set(words) <= BOILERPLATE_WORDS
+
+
+def ui_evidence(s, results, evidence):
+    """Keep the claim, reason and actual view together, including across incremental notes."""
+    if not isinstance(evidence, dict) or evidence.keys() - (results.keys() & UI_CHECKS.keys()):
+        raise ValueError("ui_evidence needs matching checklist_results for sprites, containment, siblings or clearance")
+    saved = {k: v["evidence"] for k, v in s.checklist_results.items() if "evidence" in v and k not in results}
+    def signature(reason):
+        return frozenset(re.findall(r"[^\W\d_]+", reason.casefold())).difference(BOILERPLATE_WORDS, UI_CHECKS)
+
+    seen = {signature(e.split(" ", 1)[-1]) for e in saved.values()}
+    for key, value in evidence.items():
+        if not isinstance(value, str) or len(value) > 500:
+            raise ValueError(f"{key}: expected a view id and evidence up to 500 characters")
+        vid, _, reason = value.strip().partition(" ")
+        words = signature(reason)
+        if vid not in s.views or not s.views[vid]["detail_eligible"]:
+            raise ValueError(f"{key}: start with a delivered native view id, e.g. 'v001 Close icon inset by 4 px'")
+        if len(reason.strip()) < 16 or len(words) < 3 or words in seen:
+            raise ValueError(f"{key}: give distinct concrete evidence or explain n/a after the view id")
+        seen.add(words)
+
+
+def ui_gate(s, status, findings):
+    if s.profile not in UI_PROFILES:
+        return "UNREVIEWED"
+    if status != "COMPLETE" or findings or any(
+            v["result"] in ("fail", "uncertain") for v in s.checklist_results.values()):
+        return "BLOCKED"
+    if all(s.checklist_results[k]["result"] == "n/a" for k in UI_CHECKS):
+        return "UNREVIEWED"
+    return "PASS"
 
 
 def _contains_area(box, boxes):
@@ -3158,7 +3203,7 @@ class Workbench:
                 if s.source["sha256"] == source["sha256"] and s.source["path"] == source["path"] and s.consumer == consumer \
                         and s.source["page"] == source["page"] and len(depth) < 2 \
                         and s.frame["timestamp_seconds"] == timestamp:
-                    s.image, s.goal = img, goal or s.goal
+                    s.image = img
                     self.sessions.move_to_end(s.id)
                     self._evict({s.id})
                     return {"session": s.id, "source": copy.deepcopy(s.source), "tiles": copy.deepcopy(s.tiles),
@@ -3202,24 +3247,32 @@ class Workbench:
 
     @synchronized
     def view(self, session, tile_id=None, box=None, zoom=None, enhance="none", background="checker", marks=None,
-             ruler=True, byte_limit=None):
+             ruler=True, byte_limit=None, grid=None, cells=None, named=None):
+        """One view of the session's picture. `grid` is drawn over it in place; `cells` zooms on cells of `named`, a
+        cell grid lens_look resolved them on, else of the cell grid drawn, else of the session's last one. A view on a
+        cell grid makes it the session's, so later cell names resolve on it."""
         s = self.get(session)
         if len(s.views) >= MAX_VIEWS:
             raise ValueError(f"{MAX_VIEWS} view limit reached for this session; lens_report it and open the source "
                              "again for further views")
         if tile_id is not None and not isinstance(tile_id, str):
             raise ValueError("tile_id must be a string such as r0c1")
-        if tile_id and box is not None:
-            raise ValueError("pass tile_id OR box, not both (neither = overview)")
+        if sum(v is not None for v in (tile_id or None, box, cells)) > 1:
+            raise ValueError("pass one of tile_id, box or cells (none = overview)")
         tile = None
         if tile_id:
             tile = next((t for t in s.tiles if t["id"] == tile_id), None)
             if tile is None:
                 raise ValueError(f"unknown tile id {tile_id!r}; this session has r0c0..{s.tiles[-1]['id']}")
         size = (s.source["width"], s.source["height"])
-        requested = None
+        drawn = gridlines.parse(grid, size)
+        requested, cell = None, None
         if box is not None:
             region, requested = box_clipped(box, size)
+        elif cells is not None:
+            named = named or self.cell_grid(s, drawn)
+            core, region = gridlines.resolve(named, cells, size)
+            cell = {"cells": gridlines.name(named, cells), "cell_grid": named.spec, "core": core}
         else:
             region = list(tile["box"]) if tile else [0, 0, *size]
         if zoom is not None and (isinstance(zoom, bool) or not isinstance(zoom, (int, float))
@@ -3236,31 +3289,76 @@ class Workbench:
             raise ValueError("at most 32 highlight boxes per view")
         marks = [box_checked(m, size, f"highlight {n}") for n, m in enumerate(marks, 1)]
         image = self._resident(s)
-        img, geometry = render(image, region, zoom, enhance, background, marks, ruler, s.consumer)
+        img, geometry = render(image, region, zoom, enhance, background, marks, ruler, s.consumer, drawn)
         data, fmt, lossless = encode(img, byte_limit)
         sx, sy = geometry["scale_xy"]
         vid = f"v{len(s.views) + 1:03d}"
-        kind = "box" if box is not None else "tile" if tile else "overview"
+        kind = "box" if box is not None or cell else "tile" if tile else "overview"
+        if cell or drawn is not None and drawn.cells:
+            s.grid = gridlines.stored(named if cell else drawn)
         receipt = {"id": vid, "kind": kind, "tile": tile_id or None, "box": region,
                    **({"requested_box": requested, "box_note": "clipped to the image"} if requested else {}),
+                   **(cell or {}),
+                   **({"grid_drawn": drawn.spec, "grid_untagged": geometry["grid_untagged"][:24],
+                       **({"grid_untagged_more": len(geometry["grid_untagged"]) - 24}
+                          if len(geometry["grid_untagged"]) > 24 else {})} if drawn else {}),
                    "output_size": list(img.size), "content_box": geometry["content_box"], "scale_xy": [sx, sy],
                    "requested_zoom": zoom, "zoom_note": geometry["zoom_note"], "ruler": ruler,
                    "enhance": enhance, "background": background, "highlights": marks,
                    "highlights_outside_view": geometry["highlights_outside_view"],
                    "highlights_untagged": geometry["highlights_untagged"],
                    "encoding": fmt, "lossless": lossless,
-                   "detail_eligible": enhance == "none" and not marks and lossless and min(sx, sy) >= 1,
+                   "detail_eligible": enhance == "none" and not marks and drawn is None and lossless
+                   and min(sx, sy) >= 1,
                    "notes": []}
         s.views[vid] = receipt
         self._save(s)
         meta = copy.deepcopy({k: v for k, v in receipt.items() if k != "notes"})  # callers cannot edit the ledger
         meta["mapping"] = ("source_x = box[0] + (x - content_box[0]) / scale_xy[0]; source_y = box[1] + "
                            "(y - content_box[1]) / scale_xy[1]; ruler labels are source coordinates")
-        meta["next"] = f"Look at this image, then lens_note(session, '{vid}', what it shows)."
+        if drawn:
+            meta["grid"] = gridlines.describe(drawn)
+        meta["next"] = f"Look at this image, then lens_note(session, '{vid}', what it shows)." + (
+            " Its grid lines and tags cover pixels: it is an aid, so judge pixels on a clean view." if drawn else "")
         return img, meta, data, fmt
 
     @synchronized
-    def note(self, session, view_id, observation, findings=None, checklist_results=None, verdicts=None):
+    def keep_grid(self, session, drawn):
+        """Make cell grid `drawn` the session's, as a view on it does: its cells were named to the agent."""
+        s = self.get(session)
+        s.grid = gridlines.stored(drawn)
+        self._save(s)
+
+    @staticmethod
+    def cell_grid(s, drawn=None):
+        """The grid cell names resolve on: a cell grid drawn in this call, else the session's last one, else None."""
+        if drawn is not None and drawn.cells:
+            return drawn
+        return gridlines.restored(s.grid) if s.grid else None
+
+    @synchronized
+    def review(self, sid, question, profile, full):
+        """Upgrade a path or restored session without losing previous requirements."""
+        s = self.get(sid)
+        if profile and (profile not in PROFILES or s.profile not in (None, profile)):
+            raise ValueError(f"cannot apply {profile!r} to profile {s.profile!r}, open a separate session")
+        if not isinstance(question, str) or len(question) > MAX_GOAL:
+            raise ValueError(f"question must be text of at most {MAX_GOAL} characters")
+        if (s.profile in UI_PROFILES and s.checklist_results and not is_boilerplate(s.goal)
+                and question.strip() and question.strip() != s.goal.strip()):
+            raise ValueError("UI evidence already recorded for a different question; use lens_open for a new review")
+        items = list(dict.fromkeys([*s.checklist, *PROFILES.get(profile or s.profile, [])]))
+        if len(items) > MAX_CHECKLIST:
+            raise ValueError(f"at most {MAX_CHECKLIST} checklist items")
+        s.checklist, s.profile = items, profile or s.profile
+        s.full_review |= full
+        s.goal = question.strip() or s.goal
+        self._save(s)
+        return s
+
+    @synchronized
+    def note(self, session, view_id, observation, findings=None, checklist_results=None, verdicts=None,
+             ui_evidence_by_item=None):
         """Attest one view, or with view_id None everything delivered so far that has no note yet."""
         s = self.get(session)
         everything = view_id is None
@@ -3287,6 +3385,13 @@ class Workbench:
                 if result not in CHECKLIST_RESULTS:
                     raise ValueError(f"checklist result for {item!r} must be one of {', '.join(CHECKLIST_RESULTS)}")
                 results[item] = result
+        evidence = ui_evidence_by_item if ui_evidence_by_item is not None else {}
+        if s.profile in UI_PROFILES:
+            if len(observation.strip()) < BOILERPLATE_MIN:
+                raise ValueError("UI observation needs at least 20 characters describing the actual controls")
+            ui_evidence(s, results, evidence)
+        elif evidence:
+            raise ValueError("ui_evidence needs profile='ui' or 'world-hud'")
         judged = self._check_verdicts(s, verdicts)
         fresh = [v for v in s.views.values() if not v["notes"]] if everything else [s.views[view_id]]
         # A magnified finding counts as looked at once it has a verdict: one sentence cannot clear ten of them.
@@ -3370,6 +3475,8 @@ class Workbench:
         view_id = view["id"]
         for item, result in results.items():
             s.checklist_results[item] = {"result": result, "view": view_id}
+            if item in evidence:
+                s.checklist_results[item]["evidence"] = evidence[item].strip()
         cov = self._coverage(s)
         self._save(s)
         return {"session": s.id, "view": view_id, "notes_on_view": len(view["notes"]),
@@ -3522,6 +3629,9 @@ class Workbench:
         for cid, cd in s.candidates.items():
             if cid in s.verdicts:
                 continue
+            if s.profile in UI_PROFILES:
+                pending.append(cid)
+                continue
             noted = [s.views[vid] for seq, vid in s.note_log if seq > cd["after_note"]]
             # Once lens_look magnified a finding, a note on the whole picture no longer settles it.
             if not self._shown(s, cd, [v for v in noted if cid not in magnified or v["kind"] != "overview"]):
@@ -3555,6 +3665,19 @@ class Workbench:
 
     def _status(self, s, cov):
         reasons = []
+        if ((s.full_review and not s.profile) or s.profile in UI_PROFILES) and is_boilerplate(s.goal):
+            reasons.append("supply a question via lens_look on this session (for UI add profile='ui' or 'world-hud')")
+        if s.profile in UI_PROFILES:
+            missing = [k for k in UI_CHECKS if not s.checklist_results.get(k, {}).get("evidence")]
+            if missing:
+                reasons.append("supply checklist_results and ui_evidence for " + ", ".join(missing))
+            else:
+                views = {k: s.views[s.checklist_results[k]["evidence"].split()[0]] for k in UI_CHECKS}
+                if not all(v["notes"] for v in views.values()):
+                    reasons.append("note every view cited in ui_evidence")
+                applicable = [v for k, v in views.items() if s.checklist_results[k]["result"] != "n/a"]
+                if applicable and not any(min(v["scale_xy"]) > 1 for v in applicable):
+                    reasons.append("cite a magnified view for an applicable UI check (lens_look with a small box)")
         if cov["pending_tiles"]:
             reasons.append(f"{len(cov['pending_tiles'])} tile(s) not yet observed at native scale")
         if cov["pending_candidates"]:
@@ -3608,6 +3731,7 @@ class Workbench:
                    for c in cov["pending_candidates"]]
         return {"session": s.id, "source": copy.deepcopy(s.source), "goal": s.goal, "frame": dict(s.frame),
                 "status": status, "status_reasons": reasons, "consumer": s.consumer,
+                "profile": s.profile, "ui_gate": ui_gate(s, status, findings),
                 "coverage": cov, **views, "findings": copy.deepcopy(findings),
                 "pending_candidates": copy.deepcopy(pending), **({"verdicts": copy.deepcopy(s.verdicts)} if s.verdicts else {}),
                 "scan_summary": self._scan_summary(s),
@@ -3632,13 +3756,13 @@ class Workbench:
 
     def _summary(self, s):
         cov = self._coverage(s)
+        status, findings = self._status(s, cov)[0], self._findings(s)
         return {"session": s.id, "path": s.source["path"], "page": s.source["page"], "sha256": s.source["sha256"],
                 "size": [s.source["width"], s.source["height"]], "goal": s.goal[:160],
                 "resident": s.image is not None, "delivered_views": cov["delivered_views"],
                 "observed_views": cov["observed_views"], "detail_observed_fraction": cov["detail_observed_fraction"],
                 "pending_tiles": len(cov["pending_tiles"]), "pending_candidates": len(cov["pending_candidates"]),
-                "status": self._status(s, cov)[0],
-                "findings": len(self._findings(s))}
+                "status": status, "ui_gate": ui_gate(s, status, findings), "findings": len(findings)}
 
     def _markdown(self, s, cov, findings):
         src = s.source
@@ -3665,6 +3789,10 @@ class Workbench:
             lines.append(f"- Goal: {_md(s.goal)}")
         status, reasons = self._status(s, cov)
         lines.append(f"- Status: {status}" + (f" ({'; '.join(reasons)})" if reasons else ""))
+        lines.append(f"- UI gate: {ui_gate(s, status, findings)} (profile: {s.profile or 'none'})")
+        for item, result in s.checklist_results.items():
+            if "evidence" in result:
+                lines.append(f"- {item} ({result['result']}): {_md(result['evidence'])}")
         if s.scans:
             ran = sorted({c for sc in s.scans for c in sc["ran_checks"]})
             lines.append(f"- Detectors: {len(s.scans)} lens_scan run(s), checks {', '.join(ran)}; positive control "
@@ -3699,7 +3827,8 @@ class Workbench:
             for note in v["notes"]:
                 if note["observation"].startswith("noted with v"):
                     continue
-                label = v["tile"] or v["kind"]
+                label = (v["tile"] or (f"cells {v['cells']}" if v.get("cells") else v["kind"])) \
+                    + (f" + grid {v['grid_drawn']}" if v.get("grid_drawn") else "")
                 lines.append(f"- {v['id']} {label} {v['box']} @{min(v['scale_xy']):.2f}x"
                              f"{'' if v['detail_eligible'] else ' (aid)'}: {_md(note['observation'])}")
         lines.append("")
@@ -3716,7 +3845,7 @@ class Workbench:
         del self.sessions[s.id]
         if self.state:
             self._ledger(s.id).unlink(missing_ok=True)
-        return {"closed": s.id, "status": report["status"],
+        return {"closed": s.id, "status": report["status"], "ui_gate": report["ui_gate"],
                 "coverage": {k: report["coverage"][k] for k in
                              ("detail_observed_fraction", "pending_tiles", "observed_views", "pending_candidates")},
                 "handoff_markdown": report["handoff_markdown"]}

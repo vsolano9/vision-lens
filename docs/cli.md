@@ -25,6 +25,11 @@ It prints every path with its source box, flags pure-magenta clusters (missing t
 
 ### grid: name exact coordinates
 
+For agents, prefer the in-place grid: `vision-lens look frame.png --grid auto --cell B2` (lettered cells and clean zooms
+on them by name) or `vision-lens view frame.png --no-ruler --grid 100 -o g.png` (a line every 100 px, tagged in the
+picture). Neither adds a margin, so picture pixels map to the source as printed ([README: Grids](../README.md#grids)).
+The command below is kept for scripts that read its margins.
+
 Thin translucent magenta lines every `--step` px (none at 0, so edge pixels keep their colour), with dark-on-white pixel labels and ticks in a top (x) and left (y) margin.
 
     vision-lens grid frame.png -o out/grid.png --step 100

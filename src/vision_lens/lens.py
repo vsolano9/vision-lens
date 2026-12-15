@@ -7,6 +7,7 @@ top-left; legacy ranges are inclusive (x0-x1 covers pixels x0..x1), unlike the
 workbench's half-open [left, top, right, bottom) boxes.
 
   vision-lens look IMG... [-o OUTDIR] [--box l,t,r,b]... [--find WORDS]... [--like l,t,r,b]... [--time S]...   (start here)
+                  [--grid auto|CxR|STEP] [--cell B2|B2:C3]...
   vision-lens measure IMG [--find LABEL]... [--point x,y]... [--box l,t,r,b]...
   vision-lens compare A B [-o OUTDIR] [--box l,t,r,b] [--threshold 24]
   vision-lens grid  IMG -o OUT [--step 100]
@@ -775,7 +776,7 @@ def cmd_look(a):
     blocks = look.look(bench, [str(Path(p).resolve()) for p in a.images], a.question,
                        [parse_ints(b, 4, "--box") for b in a.box or []] or None, _found_on_disk(a.find), a.time, a.page,
                        None, a.detail, a.text_lines, consumer, a.high_bit or "reduce",
-                       [parse_ints(b, 4, "--like") for b in a.like or []] or None)
+                       [parse_ints(b, 4, "--like") for b in a.like or []] or None, a.profile, a.grid, a.cell)
     _deliver(blocks[:-1], a.out)
 
 
@@ -1276,6 +1277,11 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     from .pack import add_parser
     add_parser(sub)
+    from . import ui_layout
+    ui = sub.add_parser("ui-layout", help="lint visible sprite scale, containment, HUD gaps and tab flags")
+    ui.add_argument("snapshot", help="engine JSON snapshot (docs/ui-layout.md)")
+    ui.add_argument("--report", help="also save the full JSON to a new file")
+    ui.set_defaults(func=ui_layout.command)
     select = argparse.ArgumentParser(add_help=False)
     select.add_argument("--page", type=int, help="0-based frame/page of an animated or multipage input")
     select.add_argument("--high-bit", choices=["reject", "reduce", "stretch"], default="reduce",
@@ -1291,12 +1297,18 @@ def build_parser():
     lk.add_argument("images", nargs="+", help="images or videos")
     lk.add_argument("-o", "--out", help="new folder for the pictures (omit for text only)")
     lk.add_argument("--question", default="")
+    lk.add_argument("--profile", choices=["ui", "world-hud", "3d-asset", "motion-frame"],
+                    help="show the review checklist (use MCP for receipts)")
     lk.add_argument("--box", action="append", help="l,t,r,b to magnify instead of the whole picture (repeatable)")
     lk.add_argument("--find", action="append", help="words, or a picture of an asset, to locate (repeatable)")
     lk.add_argument("--like", action="append", help="l,t,r,b around one copy of a thing in the first image: every copy "
                     "of it (repeatable)")
     lk.add_argument("--time", action="append", type=float, help="video: second to show (repeatable)")
     lk.add_argument("--detail", choices=["auto", "overview", "full"], default="auto")
+    lk.add_argument("--grid", help="also the whole picture with a grid drawn in place: auto, CxR such as 4x3 (cells A1..), "
+                    "or a step in px such as 100 (lines tagged with source coordinates)")
+    lk.add_argument("--cell", action="append", help="zoom on a grid cell or range, e.g. B2 or B2:C3 (repeatable; cells of "
+                    "--grid, which a single CLI call needs)")
     lk.add_argument("--text-lines", type=int, default=60)
     budget(lk)
     lk.set_defaults(func=cmd_look)

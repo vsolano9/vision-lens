@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vision-lens"
-version = "0.2.0"
+version = "0.3.0"
 description = "Exact local eyes for coding agents: one MCP call turns a screenshot into text with boxes, measured UI defects and magnified crops."
 readme = "README.md"
 license = "MIT"

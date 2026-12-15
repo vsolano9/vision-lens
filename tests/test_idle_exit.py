@@ -151,22 +151,22 @@ def test_server_exits_while_stdin_stays_open(tmp_path):
     """The Codex case without the proxy: stdin is never closed, yet the server leaves after the quiet period."""
     source = tmp_path / "source.png"; Image.new("RGB", (20, 10), "blue").save(source)
     env = {**os.environ, server.IDLE_EXIT_ENV: "1.5"}
-    proc = subprocess.Popen([sys.executable, "-B", "-m", "vision_lens.server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env)
-    try:
-        rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "idle-test", "version": "1"}}})
-        assert "result" in read_response(proc, 1)
-        rpc(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-        rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                   "params": {"name": "lens_open", "arguments": {"path": str(source)}}})
-        opened = read_response(proc, 2)
-        assert not opened["result"].get("isError"), opened
-        called = time.monotonic()
-        assert proc.wait(timeout=20) == 0                        # stdin is still open here
-        assert time.monotonic() - called >= 1.4                  # not before the quiet period
-        assert '"event": "idle_exit"' in proc.stderr.read().decode()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
+    with subprocess.Popen([sys.executable, "-B", "-m", "vision_lens.server"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:  # closes the pipes on the way out
+        try:
+            rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "idle-test", "version": "1"}}})
+            assert "result" in read_response(proc, 1)
+            rpc(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "lens_open", "arguments": {"path": str(source)}}})
+            opened = read_response(proc, 2)
+            assert not opened["result"].get("isError"), opened
+            called = time.monotonic()
+            assert proc.wait(timeout=20) == 0                        # stdin is still open here
+            assert time.monotonic() - called >= 1.4                  # not before the quiet period
+            assert '"event": "idle_exit"' in proc.stderr.read().decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 

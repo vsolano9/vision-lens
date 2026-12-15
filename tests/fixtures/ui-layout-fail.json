@@ -1,0 +1,11 @@
+{
+  "nodes": {
+    "clock": {"rect": [1480,188,90,22], "hud": "right"},
+    "tracker": {"rect": [1348,212,240,115], "hud": "right"},
+    "title": {"rect": [1348,212,240,22], "parent": "tracker"},
+    "lock": {"rect": [1555,212,24,24], "uv": [16,15], "parent": "title"},
+    "tab_housing": {"rect": [1357,236,222,34], "uv": [128,20], "slice": [8,0], "parent": "tracker"},
+    "tab_main": {"rect": [1361,238,104,30], "uv": [64,18], "slice": [6,0], "parent": "tab_housing", "tabs": "quests", "look": {"wrap": false, "font": 9}},
+    "tab_side": {"rect": [1471,238,104,30], "uv": [64,18], "slice": [6,0], "parent": "tab_housing", "tabs": "quests", "look": {"wrap": true, "font": 9}}
+  }
+}

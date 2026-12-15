@@ -1,0 +1,9 @@
+{
+  "nodes": {
+    "title": {"rect": [0,0,246,22]},
+    "close": {"rect": [214,3,16,16], "uv": [16,15], "parent": "title", "tolerance": 1},
+    "tab_items": {"rect": [12,30,64,18], "uv": [64,18], "tabs": "window", "look": {"wrap": false}},
+    "tab_craft": {"rect": [68,30,64,18], "uv": [64,18], "tabs": "window", "look": {"wrap": false}},
+    "tab_trade": {"rect": [124,30,64,18], "uv": [64,18], "tabs": "window", "look": {"wrap": false}}
+  }
+}

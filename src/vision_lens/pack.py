@@ -81,7 +81,7 @@ def _write_pack(bench, info, directory, staging, goal):
 
 
 def render_view(image, out, box=None, zoom=None, enhance="none", background="checker", ruler=True, page=None,
-                high_bit=None, manifest=None, expect_sha256=None):
+                high_bit=None, manifest=None, expect_sha256=None, grid=None, cells=None):
     """One extra view for a pack-based analyzer (the zoom it asked for); writes only a NEW file. With a pack
     manifest the crop is bound to that exact source, page and display conversion: a changed file or a conflicting
     --page/--high-bit/--expect-sha256 is refused. Without one, --expect-sha256 binds the file."""
@@ -116,7 +116,7 @@ def render_view(image, out, box=None, zoom=None, enhance="none", background="che
         raise ValueError(f"{info['source']['path']} changed since the pack was prepared (SHA-256 "
                          f"{info['source']['sha256']} is not {expect_sha256}); prepare a new pack")
     _img, receipt, data, fmt = bench.view(sid, box=box, zoom=zoom, enhance=enhance, background=background,
-                                          ruler=ruler)
+                                          ruler=ruler, grid=grid, cells=cells)
     suffixes = (".png",) if fmt == "png" else (".jpg", ".jpeg")
     if target.suffix.lower() not in suffixes:  # the name must tell readers (Claude Code's Read among them) the format
         target = target.with_suffix(suffixes[0])
@@ -182,11 +182,13 @@ def add_parser(sub):
     v.add_argument("--enhance", default="none", help="none|grayscale|autocontrast|brighten|darken|invert|red|green|blue|saturation")
     v.add_argument("--background", default="checker", choices=["checker", "black", "white"])
     v.add_argument("--no-ruler", action="store_true")
+    v.add_argument("--grid", help="grid drawn in place: auto, CxR such as 4x3 (cells A1..), or a step in px such as 100")
+    v.add_argument("--cells", help="instead of --box: a cell or range of --grid, e.g. B2 or B2:C3, plus a margin")
     v.add_argument("--page", type=int)
     v.add_argument("--high-bit", choices=["reject", "reduce", "stretch"], help="default reject (or the pack's)")
     v.set_defaults(func=lambda a: print(json.dumps(render_view(a.image, a.out, a.box, a.zoom, a.enhance, a.background,
                                                                not a.no_ruler, a.page, a.high_bit, a.manifest,
-                                                               a.expect_sha256), indent=2)))
+                                                               a.expect_sha256, a.grid, a.cells), indent=2)))
     p = sub.add_parser("prepare", help="read-only analyzer pack: clean overview, exact overlapping detail tiles and "
                                        "JSON manifest")
     p.add_argument("image")

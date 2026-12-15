@@ -48,8 +48,8 @@ def clip(path, frames=12, fps=10, size=(160, 120)):
     import av
     with av.open(str(path), "w") as out:
         stream = out.add_stream("libx264", rate=fps)
-        stream.width, stream.height, stream.pix_fmt = *size, "yuv420p"
-        stream.options = {"crf": "4", "g": "5"}
+        codec = stream.codec_context
+        codec.width, codec.height, codec.pix_fmt, codec.options = *size, "yuv420p", {"crf": "4", "g": "5"}
         for n in range(frames):
             frame = av.VideoFrame.from_ndarray(np.full((size[1], size[0], 3), 20 + 15 * n, np.uint8), format="rgb24")
             out.mux(stream.encode(frame))
@@ -108,6 +108,8 @@ def test_a_large_picture_says_it_is_below_native_and_full_detail_covers_it(tmp_p
     sid = next(iter(b.sessions))
     assert len(b.sessions) == 1 and len(images(blocks)) == 1 + len(wb.native_parts((3200, 1400)))
     b.note(sid, None, "Dark menu, three buttons at the top left reading Start Game, Options and Quit to Desktop.")
+    assert b.report(sid)["status"] == "INCOMPLETE"
+    look.look(b, [sid], question="Which menu actions are available?", boxes=[[0, 0, 90, 50]])
     assert b.report(sid)["status"] == "COMPLETE"
 
 
@@ -211,6 +213,14 @@ def test_a_look_after_open_keeps_the_checklist(tmp_path):
     assert b.report(path)["status"] == "INCOMPLETE"                 # the checklist is still unanswered
     b.note(path, None, "Menu with three buttons, every label clear.",
            checklist_results={item: "pass" for item in b.get(sid).checklist})
+    assert b.report(path)["status"] == "INCOMPLETE"
+    look.look(b, [sid], question="Do the three menu actions fit?", boxes=[[0, 0, 225, 125]])
+    b.note(sid, None, "The buttons form one column with aligned labels.",
+           checklist_results={item: "pass" for item in wb.UI_CHECKS},
+           ui_evidence_by_item={"sprites": "v002 Button edges stay crisp at the corners",
+                                "containment": "v001 All actions are inside the menu",
+                                "siblings": "v001 Three actions share one label inset",
+                                "clearance": "v001 Empty dark space surrounds the column"})
     assert b.report(path)["status"] == "COMPLETE"
 
 
@@ -340,6 +350,120 @@ def call(client_name, body, **env):
 
 def text_of(result):
     return "\n".join(c.text for c in result.content if c.type == "text")
+
+
+def test_ui_crop_does_not_dismiss_a_candidate(tmp_path):
+    b = Workbench()
+    look.look(b, [menu(tmp_path / "m.png", washed=True)], profile="ui", question="Are labels legible?")
+    sid = next(iter(b.sessions))
+    cid, = b.get(sid).candidates
+    look.look(b, [sid], boxes=[b.get(sid).candidates[cid]["box"]])
+    b.note(sid, None, "Third button has a pale label.")
+    assert b.report(sid)["coverage"]["pending_candidates"] == [cid]
+
+
+def test_ui_captures_over_stdio(ui_captures):
+    """A full look without a question leaves the UI unreviewed; the same session then passes or blocks the gate on
+    pixel-specific evidence."""
+    async def body(client):
+        async def invoke(name, **args):
+            reply = await client.call_tool(name, args)
+            assert not reply.is_error, text_of(reply)
+            return text_of(reply) if name == "lens_look" else reply.structured_content
+
+        paths = sorted(ui_captures.glob("*.png"))
+        assert len(paths) == 6
+        for path in paths:
+            bad = path.name.startswith("tracker")
+            collapsed = "collapsed" in path.name
+            full = path.name.endswith("900p.png")
+            text = await invoke("lens_look", images=[str(path)], detail="full", text_lines=0, consumer="codex")
+            sid = text.split(" session ")[1].split()[0]
+            assert "UI unreviewed" in text
+            assert ("1 to judge" in text if full else "none computed" in text or "0 to judge" in text)
+            note = dict(session=sid, close=True, observation="Main, Side and Daily tabs do not intersect, 12 px from right."
+                        if bad else "The close button sits at the right end of the title bar.")
+            if full:
+                note["verdicts"] = {"c001": "real: Open the map is grey on a grey button"}
+            early = await invoke("lens_note", **note)
+            assert early["status"] == "INCOMPLETE" and early["ui_gate"] == "UNREVIEWED"
+            assert "question" in " ".join(early["missing"])
+            profile = "world-hud" if bad else "ui"
+            box = [1338, 182, 1598, 336] if full else [0, 0, 50, 40] if collapsed else [3, 0, 254, 66]
+            text = await invoke("lens_look", images=[sid], boxes=[box], profile=profile, text_lines=0,
+                                question="Check the title and tabs against the layout and inspect nearby HUD edges.")
+            assert all(key in text for key in wb.UI_CHECKS)
+            vid = text.split("Pictures below: ")[1].split()[0]
+            checks = dict.fromkeys(wb.PROFILES[profile], "pass")
+            shallow = await invoke("lens_note", **note, checklist_results=checks)
+            assert shallow["status"] == "INCOMPLETE" and "ui_evidence" in " ".join(shallow["missing"])
+            if bad:
+                checks.update(sprites="fail", containment="n/a" if collapsed else "fail",
+                              siblings="n/a" if collapsed else "fail", clearance="fail")
+                evidence = dict(sprites="Lock enlarged from 16x15 to a soft 20x19 square",
+                                containment="Collapsed lock hides the title frame" if collapsed else
+                                "Close icon crosses the title base by two pixels",
+                                siblings="Tabs hidden in collapsed state" if collapsed else
+                                "Daily well has a doubled bevel beside Side",
+                                clearance="Only two pixels between the clock and tracker")
+                note["observation"] = "Lock is enlarged and crowded against the clock."
+            else:
+                checks.update(clearance="n/a")
+                evidence = dict(sprites="Close X crisp within one pixel of native size",
+                                containment="Title text stays clear of the X at right",
+                                siblings="All three tabs share matching bevel heights",
+                                clearance="Isolated window crop excludes exterior HUD neighbours")
+                note["observation"] = "The window has three level tabs and a compact close icon."
+            final = await invoke("lens_note", **note, checklist_results=checks,
+                                 ui_evidence={k: f"{vid} {v}" for k, v in evidence.items()})
+            assert final["status"] == "COMPLETE" and final["closed"]
+            assert final["ui_gate"] == ("BLOCKED" if bad else "PASS")
+            assert evidence["siblings"] in final["handoff_markdown"]
+
+    call("codex-mcp-client", body)
+
+
+def test_ui_evidence_is_specific_and_survives_restart(tmp_path, ui_captures):
+    b = Workbench(str(tmp_path))
+    path = str(ui_captures / "window-scene.png")
+    look.look(b, [path], profile="ui", question="Is the header intact?", checks=[], text_lines=0)
+    sid = next(iter(b.sessions))
+    b = Workbench(str(tmp_path))
+    with pytest.raises(ValueError, match="separate session"):
+        look.look(b, [sid], profile="motion-frame")
+    with pytest.raises(ValueError, match="20 characters"):
+        b.note(sid, None, "x")
+    note = "The Garden title bar sits above the tab strip."
+    results = dict.fromkeys(wb.PROFILES["ui"], "pass")
+    for bad in ["v001 looks good", "v404 This view was never delivered", "v001 11111 22222 333333"]:
+        with pytest.raises(ValueError):
+            b.note(sid, None, note, checklist_results=results, ui_evidence_by_item={"sprites": bad})
+    with pytest.raises(ValueError, match="distinct"):
+        b.note(sid, None, note, checklist_results=results,
+               ui_evidence_by_item=dict.fromkeys(wb.UI_CHECKS, "v001 Same text for every check"))
+    assert not b.get(sid).checklist_results
+    evidence = dict(sprites="v001 Close icon has crisp edges", containment="v001 Title stays inside the frame",
+                    siblings="v001 All three tabs match in height", clearance="v001 Neighbour HUD outside this crop")
+    b.note(sid, None, note, checklist_results=results, ui_evidence_by_item=evidence)
+    assert "magnified" in " ".join(b.report(sid)["status_reasons"])
+    look.look(b, [sid], boxes=[[3, 0, 254, 60]], checks=[], text_lines=0)
+    b.note(sid, None, note, checklist_results={"clearance": "n/a"},
+           ui_evidence_by_item={"clearance": "v002 Neighbour HUD outside this crop"})
+    assert "magnified" in " ".join(b.report(sid)["status_reasons"])
+    b.note(sid, None, note, checklist_results={"sprites": "uncertain"},
+           ui_evidence_by_item={"sprites": "v002 Close texture lacks a source reference"})
+    assert b.report(sid)["ui_gate"] == "BLOCKED"
+    b.note(sid, None, note, checklist_results={"sprites": "pass"},
+           ui_evidence_by_item={"sprites": "v002 Close texture has native dimensions"})
+    assert Workbench(str(tmp_path)).report(sid)["ui_gate"] == "PASS"
+    for ref in (path, sid):
+        with pytest.raises(ValueError, match="different question"):
+            look.look(b, [ref], question="Is the bottom row clipped?")
+    assert b.report(sid)["goal"] == "Is the header intact?"
+    assert b.report()["sessions"][0]["ui_gate"] == "PASS"
+    b.note(sid, None, note, findings=[dict(box=[0, 0, 32, 32], text="Border uncertain", confidence="uncertain")])
+    assert b.report(sid)["ui_gate"] == "BLOCKED"
+    assert b.close(sid)["ui_gate"] == "BLOCKED"
 
 
 @pytest.mark.parametrize("client_name, widest", [("claude-code", 2000), ("codex-mcp-client", 2048), ("other", 1568)])

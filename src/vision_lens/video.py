@@ -26,7 +26,7 @@ def _open(path):
         container.close()
         raise ValueError(f"{path} has no video stream")
     stream = container.streams.video[0]
-    stream.thread_type = "AUTO"
+    stream.codec_context.thread_type = "AUTO"
     return container, stream
 
 
@@ -45,9 +45,10 @@ def _probe(path, _size, _mtime):
         rate = float(stream.average_rate) if stream.average_rate else None
         seconds = float(stream.duration * stream.time_base) if stream.duration else \
             container.duration / 1_000_000 if container.duration else None
-        return {"width": stream.width, "height": stream.height, "fps": round(rate, 3) if rate else None,
+        codec = stream.codec_context
+        return {"width": codec.width, "height": codec.height, "fps": round(rate, 3) if rate else None,
                 "seconds": round(seconds, 3) if seconds else None, "frames": stream.frames or None,
-                "codec": stream.codec_context.name}
+                "codec": codec.name}
 
 
 def probe(path):

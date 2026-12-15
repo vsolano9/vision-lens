@@ -63,6 +63,8 @@ the command. Run `uvx vision-lens --version` once to warm the cache so the first
 | --- | --- |
 | Is this screen right? What does it say? | `lens_look(images=[...])`, up to 8 images per call |
 | Look closer here | `lens_look(images=[...], boxes=[[l,t,r,b], ...])` |
+| Where in the picture? Zoom without computing coordinates | `lens_look(images=[...], grid="auto")`, then `cells=["B2", "C3:D4"]` ([Grids](#grids)) |
+| Is this aligned, centred, level, evenly spaced? (by eye) | `lens_view(path, grid=50)`: a line every 50 source px tagged with its coordinate |
 | Where do I click? | `lens_look(images=[...], find=["Start"])`: the label, the button around it, the point to click |
 | Where is this icon, how many, which version? | `lens_look(images=[...], find=["/abs/path/coin.png"])`: every copy at any size |
 | How many of these are there? (no file of it) | `lens_look(images=[...], like=[[l,t,r,b]])`: box one copy, every copy is counted |
@@ -70,7 +72,9 @@ the command. Run `uvx vision-lens --version` once to warm the cache so the first
 | Which colour, contrast, margin, gap? Is it centred? | `lens_measure(image, find=["Save", "Cancel"], points=[...], boxes=[...])` |
 | What changed? | `lens_compare(before, after)`: changed regions, words added, gone or moved, magnified pairs |
 | Only the text | `lens_ocr(image)` |
-| Proof that all of it was inspected | `lens_look(detail="full")`, then `lens_note(session, observation, verdicts={...}, close=true)` |
+| Proof that all of it was inspected | `lens_look(detail="full", question=...)`, then `lens_note(session, observation, verdicts={...}, close=true)` |
+| Is this UI approved? | the same with `profile="ui"` (or `"world-hud"`) and `ui_evidence`; `ui_gate` says PASS ([UI review](#ui-review)) |
+| Sprite scale, overhang, HUD distance and tab styling | `vision-lens ui-layout snapshot.json` on resolved layout geometry ([docs/ui-layout.md](docs/ui-layout.md)) |
 | Exact zoom, one channel, marks, transparency background | `lens_view` |
 | The defect checks as data | `lens_scan` |
 
@@ -78,12 +82,55 @@ Boxes are `[left, top, right, bottom)` in source pixels after EXIF orientation. 
 image's absolute path. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA, DDS, ICO, AVIF, HEIC, QOI and video frames (MP4, WebM, MOV)
 are read; see [docs/formats.md](docs/formats.md).
 
+### Grids
+
+`grid` draws a grid inside the picture, so a gridded view maps to the source exactly as the clean one does: no margin,
+no shifted coordinates.
+
+- `grid="auto"` or `"CxR"` (`"4x3"`: columns A-D by rows 1-3): lettered cells, each tagged in its top left corner.
+  `auto` aims at square cells of about 320 px: 6x3 for 1920x1080, 8x4 for 3840x2160, 3x2 for 800x600. The reply lists
+  each column's x range and each row's y range, so `B2` is a box without arithmetic.
+- `grid=100` (or `"100px"`): a line every 100 source px, tagged with its coordinate, for alignment, centring, a level
+  horizon and even spacing by eye. `lens_measure` gives the exact numbers.
+- `cells=["B2", "C3:D4"]` zooms on cells by name: each a clean picture of the cells plus a margin (a tenth of a cell, 8
+  to 32 px), with its exact source box in the text. Cells are those of `grid` in the same call, else of the last cell
+  grid shown for that image.
+
+Lines are 1 px dashes, light and dark in turn, so they show on white UI and dark scenes alike; tags never touch each
+other or a line. A grid whose lines would come closer than 12 delivered px is refused with the step or cell count that
+works. Lines still cover pixels, so a gridded view is an aid like marks: `lens_look` adds it beside the clean pictures,
+it never counts for coverage and it cannot be cited as UI evidence. Grids name places and save the arithmetic; they do
+not sharpen the eye, which is why they are opt-in ([validation](docs/validation.md#grids-030)).
+
 ### Inspection receipts
 
 For reviews and ship gates, `lens_look(detail="full")` delivers every part of the picture at native scale, and
 `lens_note(..., close=true)` returns `COMPLETE` only when every part was looked at and every high or medium finding was
 judged `real`, `false: why` or `unsure: why`. Its `handoff_markdown` (source SHA-256, coverage, findings, dismissals with
-reasons) pastes straight into a PR or a handoff. Filler notes such as "looks fine" are refused.
+reasons) pastes straight into a PR or a handoff. Filler notes such as "looks fine" are refused. A full review needs a
+`question`: what the look is meant to settle.
+
+### UI review
+
+`COMPLETE` means the picture was inspected, not that the UI is right. For UI approval start with
+`lens_look(images=[path], profile="ui", question="Do the controls fit the title and match the reference?",
+detail="full")` (`world-hud` for overlays on a scene), then look again on the same session with `boxes` around controls,
+borders and neighbouring windows. Answer every checklist item in `checklist_results` (`pass`, `fail`, `uncertain` or
+`n/a`) and give `ui_evidence` for the four UI checks, each value starting with a delivered native view id:
+
+```json
+{
+  "sprites": "v002 Close X keeps crisp 16x15 source edges",
+  "containment": "v002 Title cap clears the X by 4 px",
+  "siblings": "v002 Both tab wells share an 18 px bevel height",
+  "clearance": "v001 Isolated panel crop excludes neighbouring windows"
+}
+```
+
+Each piece of evidence must be distinct and concrete, at least one applicable check must cite a magnified view, and
+every high or medium finding needs a verdict. `ui_gate` is then `PASS`; failed or uncertain checks and reported defects
+give `BLOCKED`, and a missing profile or four `n/a` answers give `UNREVIEWED`. Evidence is the reviewer's testimony; for
+exact layout assertions use [`vision-lens ui-layout`](docs/ui-layout.md).
 
 ## Command line
 
@@ -94,6 +141,8 @@ vision-lens look shot.png -o out/ --find "Start"
 vision-lens measure shot.png --point 10,20 --box 40,40,200,90
 vision-lens compare before.png after.png -o diff/
 vision-lens scan shot.png --json      # exit 0 clean, 1 findings, 3 checks unreliable
+vision-lens look shot.png -o out/ --grid auto --cell B2
+vision-lens ui-layout snapshot.json   # exit 0 pass, 1 problems, 2 invalid input
 ```
 
 `vision-lens scan` in CI fails a build when a screenshot gains a cut label or unreadable text. More commands (grids,

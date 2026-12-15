@@ -93,7 +93,8 @@ def roughly(rng, truth):
 
 
 def near(a, b, loose=False):
-    """The centres of the boxes within 3 px; loosely, within a quarter of the true copy's size."""
+    """The centres of the boxes within 3 px on each axis; loosely, within an eighth of the true copy's width plus
+    height (at least 3 px). Coordinates are compared doubled (l + r is twice the centre), so slack is twice that."""
     slack = max(6, (b[2] - b[0] + b[3] - b[1]) // 4) if loose else 6
     return all(abs(a[i] + a[i + 2] - b[i] - b[i + 2]) <= slack for i in (0, 1))
 
