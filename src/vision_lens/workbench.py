@@ -40,6 +40,7 @@ MAX_BYTES = 100_000_000
 MAX_VIEWS = 1024             # 256 tiles + overview, with headroom for zooms and aids
 MAX_NOTES_PER_VIEW = 16
 MAX_SESSIONS = 256           # ledgers kept; images are evicted and reloaded independently
+MAX_REPORT_DISK_SESSIONS = 50  # sessions held only on disk that one lens_report() lists; the rest are counted
 MAX_PAGES = 10_000
 MAX_ZOOM = 16
 MAX_GOAL = 4000
@@ -2964,6 +2965,8 @@ class Session:
 
 VERDICTS = ("real", "false", "unsure")
 LEDGER_DAYS = 7
+LEDGER_FIELDS = tuple(f.name for f in fields(Session) if f.name not in ("image", "stamp"))
+SESSION_ID = re.compile(r"[0-9a-f]{8,32}")
 
 
 UI_CHECKS = {
@@ -3059,6 +3062,17 @@ def _md(text, table=False):
     return f"{fence}{pad}{s}{pad}{fence}"
 
 
+def _when_free(action):
+    """A file action on a ledger, tried again for up to a second: Windows refuses to replace or remove a file another
+    server is reading, and to read one that is being replaced."""
+    for wait in (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4):
+        try:
+            return action()
+        except PermissionError:
+            clock.sleep(wait)
+    return action()
+
+
 class Workbench:
     """`state` is a folder for session ledgers (no pixels), so a session id outlives an idle exit of the server and can
     be handed to another agent's server on this machine; None keeps them in memory."""
@@ -3083,29 +3097,61 @@ class Workbench:
     def _save(self, s):
         if not self.state:
             return
-        data = {f.name: getattr(s, f.name) for f in fields(Session) if f.name not in ("image", "stamp")}
+        data = {name: getattr(s, name) for name in LEDGER_FIELDS}
         temp = self.state / f"{s.id}.{secrets.token_hex(4)}.tmp"
         temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, self._ledger(s.id))
+        _when_free(lambda: os.replace(temp, self._ledger(s.id)))
         s.stamp = self._ledger(s.id).stat().st_mtime_ns
+
+    def _read_ledger(self, sid, image=None):
+        """The stored session `sid`, or None when the folder has no such file. ValueError: the file is no ledger."""
+        path = self._ledger(sid)
+        try:
+            stamp, text = _when_free(lambda: (path.stat().st_mtime_ns, path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return None
+        data = json.loads(text)
+        if not isinstance(data, dict) or data.get("id") != sid or not isinstance(data.get("source"), dict) \
+                or not {"path", "width", "height", "page", "sha256"} <= data["source"].keys():
+            raise ValueError(f"{path.name} is not the ledger of a session")
+        try:
+            return Session(image=image, stamp=stamp, **{k: v for k, v in data.items() if k in LEDGER_FIELDS})
+        except TypeError as exc:                                    # a field every session has is missing
+            raise ValueError(f"{path.name} is not the ledger of a session ({exc})") from None
 
     def _restore(self, sid):
         """The stored ledger when this process has none, or an older copy of it."""
-        if not self.state or not re.fullmatch(r"[0-9a-f]{8,32}", sid):
+        if not self.state or not SESSION_ID.fullmatch(sid):
             return
+        held = self.sessions.get(sid)
         try:
-            stamp = self._ledger(sid).stat().st_mtime_ns
-            held = self.sessions.get(sid)
-            if held and held.stamp == stamp:
+            if held and held.stamp == self._ledger(sid).stat().st_mtime_ns:
                 return
-            data = json.loads(self._ledger(sid).read_text(encoding="utf-8"))
+            stored = self._read_ledger(sid, held.image if held else None)
         except (OSError, ValueError):
             return
-        self.sessions[sid] = Session(image=held.image if held else None, stamp=stamp, **data)
+        if stored:
+            self.sessions[sid] = stored
+            self._trim_sessions()
+
+    def _trim_sessions(self):
+        """Hold the MAX_SESSIONS used last. An evicted session nobody noted anything in leaves no ledger behind, unless
+        another server changed that ledger since this one last did: a note may be in it."""
+        while len(self.sessions) > MAX_SESSIONS:
+            _, old = self.sessions.popitem(last=False)
+            if old.image is not None:
+                old.image.close()
+            if self.state and not old.notes:
+                path = self._ledger(old.id)
+                try:
+                    if path.stat().st_mtime_ns == old.stamp:
+                        path.unlink()
+                except OSError:
+                    continue    # gone already, or being read: it goes after LEDGER_DAYS
 
     @staticmethod
     def _is_path(ref):
-        return bool(isinstance(ref, str) and not re.fullmatch(r"[0-9a-f]{8,32}", ref.strip()) and re.search(r"[\\/]|\.\w+$", ref))
+        return bool(isinstance(ref, str) and not SESSION_ID.fullmatch(ref.strip()) and re.search(r"[\\/]|\.\w+$", ref))
 
     def resolve(self, ref, **open_args):
         """A session id as it is; an image path becomes its session, reusing the open one for the same file."""
@@ -3134,7 +3180,7 @@ class Workbench:
             self._restore(session)
         if not isinstance(session, str) or session not in self.sessions:
             raise ValueError(f"unknown session {session!r}: never opened, closed, or dropped after {MAX_SESSIONS} "
-                             "newer sessions; lens_report() lists live sessions, and every tool also takes the image's "
+                             "newer sessions; lens_report() lists the open ones, and every tool also takes the image's "
                              "absolute path instead of a session id")
         self.sessions.move_to_end(session)
         return self.sessions[session]
@@ -3223,10 +3269,7 @@ class Workbench:
                                      consumer=consumer, profile=profile, checklist=items)
         self._save(self.sessions[sid])
         self._evict({sid})
-        while len(self.sessions) > MAX_SESSIONS:
-            _, old = self.sessions.popitem(last=False)
-            if old.image is not None:
-                old.image.close()
+        self._trim_sessions()
         lm, tm = ruler_margins([0, 0, img.width, img.height])
         tokens = 0
         for region in [[0, 0, img.width, img.height]] + [t["box"] for t in tiles]:
@@ -3665,8 +3708,9 @@ class Workbench:
 
     def _status(self, s, cov):
         reasons = []
-        if ((s.full_review and not s.profile) or s.profile in UI_PROFILES) and is_boilerplate(s.goal):
-            reasons.append("supply a question via lens_look on this session (for UI add profile='ui' or 'world-hud')")
+        if (s.full_review or s.profile in UI_PROFILES) and is_boilerplate(s.goal):
+            reasons.append("supply a specific question via lens_look on this session"
+                           + ("" if s.profile else " (for UI add profile='ui' or 'world-hud')"))
         if s.profile in UI_PROFILES:
             missing = [k for k in UI_CHECKS if not s.checklist_results.get(k, {}).get("evidence")]
             if missing:
@@ -3716,12 +3760,51 @@ class Workbench:
                 "meaning": "no lens_scan was run: no computed defect check backs this review" if not s.scans else
                 "high/medium candidates must each be viewed at native scale and noted after the scan"}
 
+    def _stored_summaries(self):
+        """(rows, how many more there are, how many files are no ledger) for the sessions only the folder holds, newest
+        first. They are read, not loaded: a listing pushes no live session out of memory."""
+        found = []
+        if self.state and self.state.is_dir():
+            with os.scandir(self.state) as entries:
+                for entry in entries:
+                    sid, suffix = os.path.splitext(entry.name)
+                    if suffix != ".json" or not SESSION_ID.fullmatch(sid) or sid in self.sessions or not entry.is_file():
+                        continue
+                    try:
+                        found.append((entry.stat().st_mtime_ns, sid))
+                    except OSError:
+                        continue    # another server closed it meanwhile
+        found.sort(key=lambda f: (-f[0], f[1]))
+        rows, corrupt = [], 0
+        for n, (changed_ns, sid) in enumerate(found):
+            if len(rows) == MAX_REPORT_DISK_SESSIONS:
+                return rows, len(found) - n, corrupt
+            try:
+                s = self._read_ledger(sid)
+            except (OSError, ValueError):
+                corrupt += 1
+                continue
+            if s:                   # None: another server closed it meanwhile
+                rows.append(self._summary(s, age_seconds=round(max(0.0, clock.time() - changed_ns / 1e9), 1)))
+        return rows, 0, corrupt
+
     @synchronized
     def report(self, session=None, include_views=False):
-        if session is None:
-            return {"sessions": [self._summary(s) for s in reversed(self.sessions.values())],
-                    "meaning": "most recently used first; pass a session id for its full report"}
-        s = self.get(session)
+        """The full report of one session, or a row for each open one when none is named."""
+        if session is not None:
+            return self._session_report(self.get(session), include_views)
+        held = [self._summary(s) for s in reversed(self.sessions.values())]
+        stored, omitted, corrupt = self._stored_summaries()
+        return {"sessions": held + stored,
+                "counts": {"in_memory": len(held), "disk_persisted": len(stored) + omitted, "disk_listed": len(stored),
+                           "disk_omitted": omitted, "total_unclosed": len(held) + len(stored) + omitted,
+                           **({"corrupt_ledgers": corrupt} if corrupt else {})},
+                "meaning": f"this server's sessions, most recently used first, then up to {MAX_REPORT_DISK_SESSIONS} held "
+                           "only on disk, newest first: from before a restart, or another agent's, whose server may "
+                           "still use them. Pass a session id for its full report; lens_close(session) drops it, so "
+                           "close only your own"}
+
+    def _session_report(self, s, include_views=False):
         cov = self._coverage(s)
         findings = self._findings(s)
         views = {"views": copy.deepcopy(list(s.views.values()))} if include_views else \
@@ -3754,15 +3837,19 @@ class Workbench:
                              "text": what, "view": cid})
         return rows
 
-    def _summary(self, s):
+    def _summary(self, s, age_seconds=None):
+        """One row of the listing. `age_seconds`, the time since its last change, marks a session read from disk."""
         cov = self._coverage(s)
         status, findings = self._status(s, cov)[0], self._findings(s)
+        in_memory = age_seconds is None
         return {"session": s.id, "path": s.source["path"], "page": s.source["page"], "sha256": s.source["sha256"],
                 "size": [s.source["width"], s.source["height"]], "goal": s.goal[:160],
-                "resident": s.image is not None, "delivered_views": cov["delivered_views"],
+                "in_memory": in_memory, "storage": "memory" if in_memory else "disk",
+                "resident": s.image is not None, "notes": s.notes, "delivered_views": cov["delivered_views"],
                 "observed_views": cov["observed_views"], "detail_observed_fraction": cov["detail_observed_fraction"],
                 "pending_tiles": len(cov["pending_tiles"]), "pending_candidates": len(cov["pending_candidates"]),
-                "status": status, "ui_gate": ui_gate(s, status, findings), "findings": len(findings)}
+                "status": status, "ui_gate": ui_gate(s, status, findings), "findings": len(findings),
+                **({} if in_memory else {"age_seconds": age_seconds})}
 
     def _markdown(self, s, cov, findings):
         src = s.source
@@ -3838,14 +3925,25 @@ class Workbench:
 
     @synchronized
     def close(self, session):
-        s = self.get(session)
-        report = self.report(s.id)
+        stored = None
+        if self.state and isinstance(session, str) and session not in self.sessions and SESSION_ID.fullmatch(session):
+            # Straight from the folder: loading it could push a live session out of memory.
+            try:
+                stored = self._read_ledger(session)
+            except ValueError:
+                _when_free(lambda: self._ledger(session).unlink(missing_ok=True))
+                return {"closed": session, "storage": "disk", "status": "CORRUPT", "ui_gate": "UNREVIEWED",
+                        "handoff_markdown": f"### Vision Lens: `{session}`\n- Status: CORRUPT (its file on disk was no "
+                                            "session ledger and is removed)"}
+        s = stored or self.get(session)
+        report = self._session_report(s)
+        if self.state:
+            _when_free(lambda: self._ledger(s.id).unlink(missing_ok=True))
         if s.image is not None:
             s.image.close()
-        del self.sessions[s.id]
-        if self.state:
-            self._ledger(s.id).unlink(missing_ok=True)
-        return {"closed": s.id, "status": report["status"], "ui_gate": report["ui_gate"],
+        self.sessions.pop(s.id, None)
+        return {"closed": s.id, "storage": "disk" if stored else "memory", "status": report["status"],
+                "ui_gate": report["ui_gate"],
                 "coverage": {k: report["coverage"][k] for k in
                              ("detail_observed_fraction", "pending_tiles", "observed_views", "pending_candidates")},
                 "handoff_markdown": report["handoff_markdown"]}

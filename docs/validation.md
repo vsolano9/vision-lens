@@ -113,7 +113,8 @@ step grid.
 A full look on a game window once closed COMPLETE with an empty question, an optional checklist and no finding on the
 crops, although the window's lock icon was drawn at 24x24 for 16x15 art, its tab housing's fixed centre was stretched
 and the window sat 2 px under a clock. Coverage was right; approval was never asked. Since 0.3.0 the `ui` and `world-hud` profiles add four
-checks (sprites, containment, siblings, clearance), a full review needs a question, each UI check needs `ui_evidence`
+checks (sprites, containment, siblings, clearance), a full review needs a question (since 0.3.1 also with the
+`3d-asset` and `motion-frame` profiles, which could close COMPLETE without one), each UI check needs `ui_evidence`
 citing a delivered native view, at least one applicable check must cite a magnified view, and `ui_gate` reports
 PASS, BLOCKED or UNREVIEWED apart from coverage. `tests/test_look.py` replays that flow over stdio on synthetic windows
 and a synthetic HUD: no question leaves the gate UNREVIEWED; shallow notes, repeated or boilerplate evidence and
@@ -123,6 +124,22 @@ gridded views are refused; the clean windows PASS and the crowded tracker is BLO
 distances from resolved layout geometry. `tests/test_ui_layout.py` covers the same crowded tracker (five unsliced axes
 off native size, three resized fixed centres, one overhang, one 2 px HUD gap, one tab style mismatch), a 5x divider
 stretch at an integer ratio, a clean window and invalid input.
+
+## Sessions on disk, 0.3.1
+
+All servers of one user share a ledger folder, and since 0.3.1 `lens_report()` reads the ledgers of other servers too.
+Windows refuses to replace a file while it is open, and to read one while it is being replaced; in these runs that
+lasted up to 0.3 s. So a refused file action on a ledger is tried again for up to a second. Two runs of 8 s each way on
+a fully loaded machine: one process saves a ledger in a loop, as every view and note does, and others list in a loop.
+
+| | One try | 0.3.1 |
+| --- | ---: | ---: |
+| Saves refused, each a failed tool call | 5.5% and 7.0% | 0 of 3,958 |
+| Listings that called the healthy ledger corrupt | 30% and 38% | 0 of 6,114 |
+
+`tests/test_look.py` keeps a ledger open during a note and a close and refuses its first reads. It also checks that an
+evicted session leaves no ledger unless something was noted in it, here or by another server, that a listing loads
+nothing, and that a restarted server can note in and close what the last one left open.
 
 ## A full inspection through stdio
 

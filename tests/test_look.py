@@ -3,7 +3,12 @@ note with verdicts must turn a look into a complete receipt."""
 import asyncio
 import base64
 import io
+import json
+import os
 import sys
+import threading
+import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -110,6 +115,22 @@ def test_a_large_picture_says_it_is_below_native_and_full_detail_covers_it(tmp_p
     b.note(sid, None, "Dark menu, three buttons at the top left reading Start Game, Options and Quit to Desktop.")
     assert b.report(sid)["status"] == "INCOMPLETE"
     look.look(b, [sid], question="Which menu actions are available?", boxes=[[0, 0, 90, 50]])
+    assert b.report(sid)["status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("profile", [None, "3d-asset", "motion-frame"])
+def test_a_full_review_needs_a_question_whatever_its_profile(tmp_path, profile):
+    b, path, plain = Workbench(), menu(tmp_path / "asset.png"), dict(checks=[], text_lines=0)
+    asks = "Full receipt needs a specific question."
+    assert asks in words(look.look(b, [path], profile=profile, detail="full", **plain))
+    sid = next(iter(b.sessions))
+    b.note(sid, None, "Three dark menu buttons rendered cleanly at native scale.",
+           checklist_results=dict.fromkeys(wb.PROFILES[profile], "pass") if profile else None)
+    assert asks in words(look.look(b, [sid], question="Looks good?", **plain))      # filler asks nothing
+    reason, = b.report(sid)["status_reasons"]
+    assert "question" in reason and ("profile=" in reason) == (profile is None)
+    asked = words(look.look(b, [sid], question="Do the button edges match the reference?", **plain))
+    assert asks not in asked and ("UI unreviewed" in asked) == (profile is None)
     assert b.report(sid)["status"] == "COMPLETE"
 
 
@@ -255,6 +276,139 @@ def test_ledger_survives_a_restart(tmp_path):
     second.close(sid)
     with pytest.raises(ValueError, match="unknown session"):
         Workbench(state).report(sid)
+
+
+# ---------------------------------------------------------------- sessions on disk
+
+SEEN = "Three dark menu buttons with white labels rendered cleanly."
+
+
+def test_an_evicted_session_leaves_a_ledger_only_when_something_was_noted(tmp_path, monkeypatch):
+    monkeypatch.setattr(wb, "MAX_SESSIONS", 3)
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    b = Workbench(state)
+    ids = [b.open(path)["session"] for _ in range(4)]
+    assert list(b.sessions) == ids[1:] and {p.stem for p in state.iterdir()} == set(ids[1:])
+    with pytest.raises(ValueError, match="unknown session"):
+        b.report(ids[0])
+    restarted = Workbench(state).report()
+    assert {row["session"] for row in restarted["sessions"]} == set(ids[1:])
+    assert restarted["counts"] == {"in_memory": 0, "disk_persisted": 3, "disk_listed": 3, "disk_omitted": 0,
+                                   "total_unclosed": 3}
+
+    noted = b.open(path)["session"]
+    b.view(noted)
+    b.note(noted, None, SEEN)
+    live = [b.open(path)["session"] for _ in range(3)]
+    assert list(b.sessions) == live
+    assert [(r["session"], r["in_memory"], r["storage"], r["notes"]) for r in b.report()["sessions"]] == [
+        *((sid, True, "memory", 0) for sid in reversed(live)), (noted, False, "disk", 1)]
+    closed = b.close(noted)
+    assert closed["closed"] == noted and closed["storage"] == "disk" and SEEN in closed["handoff_markdown"]
+    assert not (state / f"{noted}.json").exists() and list(b.sessions) == live      # it pushed no live one out
+
+
+def test_a_session_read_back_from_disk_counts_against_the_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(wb, "MAX_SESSIONS", 2)
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    stored = Workbench(state).open(path)["session"]
+    b = Workbench(state)
+    live = [b.open(path)["session"] for _ in range(2)]
+    assert b.report(stored)["session"] == stored and list(b.sessions) == [live[1], stored]
+
+
+def test_eviction_keeps_a_ledger_another_server_noted_on(tmp_path, monkeypatch):
+    """A session id may be handed to another agent's server: this one's copy has no note then, the file has."""
+    monkeypatch.setattr(wb, "MAX_SESSIONS", 1)
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    b, other = Workbench(state), Workbench(state)
+    sid = b.open(path)["session"]
+    other.view(sid)
+    other.note(sid, None, SEEN)
+    b.open(path)
+    assert sid not in b.sessions and SEEN in Workbench(state).report(sid)["handoff_markdown"]
+
+
+def test_the_listing_adds_sessions_only_the_disk_holds_newest_first(tmp_path, monkeypatch):
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    first = Workbench(state)
+    ids = [first.open(path)["session"] for _ in range(4)]
+    later = state / f"{ids[0]}.json"                                # from a version that stores one field more
+    later.write_text(json.dumps(json.loads(later.read_text("utf-8")) | {"not_known_yet": 1}), "utf-8")
+    now = time.time_ns()
+    for sid, seconds_ago in zip(ids, (10, 8, 8, 5)):
+        os.utime(state / f"{sid}.json", ns=(now - seconds_ago * 10**9,) * 2)
+
+    b = Workbench(state)
+    live, stored = b.open(path)["session"], [ids[3], *sorted(ids[1:3]), ids[0]]
+    listing = b.report()
+    assert [row["session"] for row in listing["sessions"]] == [live, *stored]
+    assert list(b.sessions) == [live]                               # read for the listing, not loaded
+    assert all(row["storage"] == "disk" and row["age_seconds"] >= 5 for row in listing["sessions"][1:])
+    assert listing["counts"] == {"in_memory": 1, "disk_persisted": 4, "disk_listed": 4, "disk_omitted": 0,
+                                 "total_unclosed": 5}
+
+    monkeypatch.setattr(wb, "MAX_REPORT_DISK_SESSIONS", 2)
+    capped = b.report()
+    assert [row["session"] for row in capped["sessions"]] == [live, *stored[:2]]
+    assert [capped["counts"][k] for k in ("disk_persisted", "disk_listed", "disk_omitted")] == [4, 2, 2]
+
+
+@pytest.mark.parametrize("damage", ["cut off", "another file", "a field missing"])
+def test_a_file_that_is_no_ledger_is_counted_and_can_be_closed(tmp_path, damage):
+    state = tmp_path / "state"
+    sid = Workbench(state).open(menu(tmp_path / "m.png"))["session"]
+    ledger = state / f"{sid}.json"
+    whole = ledger.read_text("utf-8")
+    without = {name: value for name, value in json.loads(whole).items() if name != "tiles"}
+    ledger.write_text({"cut off": whole[:-1], "another file": "[]", "a field missing": json.dumps(without)}[damage], "utf-8")
+    b = Workbench(state)
+    listing = b.report()
+    assert listing["sessions"] == [] and listing["counts"]["corrupt_ledgers"] == 1
+    assert b.close(sid)["status"] == "CORRUPT" and not list(state.iterdir())
+    for gone in (b.report, b.close):
+        with pytest.raises(ValueError, match="unknown session"):
+            gone(sid)
+
+
+def test_a_ledger_another_server_is_reading_can_still_be_saved_and_closed(tmp_path):
+    """Windows refuses to replace or remove an open file, and every listing opens the ledgers of all servers: without a
+    second try one agent's listing makes another agent's note fail."""
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    b = Workbench(state)
+    sid = b.open(path)["session"]
+    b.view(sid)
+
+    def read_for_a_moment():
+        threading.Timer(0.15, open(state / f"{sid}.json", encoding="utf-8").close).start()
+
+    read_for_a_moment()
+    b.note(sid, None, SEEN)
+    assert SEEN in Workbench(state).report(sid)["handoff_markdown"]
+    read_for_a_moment()
+    assert b.close(sid)["closed"] == sid and not list(state.iterdir())
+
+
+def test_a_ledger_that_is_being_replaced_is_no_corrupt_one(tmp_path, monkeypatch):
+    """Windows refuses to read a file while another server replaces it, for some milliseconds."""
+    state, refusals, read_text = tmp_path / "state", [0], Path.read_text
+    sid = Workbench(state).open(menu(tmp_path / "m.png"))["session"]
+
+    def busy(self, *args, **kwargs):
+        if refusals[0]:
+            refusals[0] -= 1
+            raise PermissionError(13, "Permission denied", str(self))
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", busy)
+    refusals[0] = 3
+    listing = Workbench(state).report()
+    assert [row["session"] for row in listing["sessions"]] == [sid] and "corrupt_ledgers" not in listing["counts"]
+    refusals[0] = 1000                                              # one that stays locked is not thrown away either
+    with pytest.raises(PermissionError):
+        Workbench(state).close(sid)
+    refusals[0] = 3
+    assert Workbench(state).close(sid)["status"] == "INCOMPLETE" and not list(state.iterdir())
 
 
 # ---------------------------------------------------------------- measure
@@ -486,10 +640,14 @@ def test_look_then_one_note_over_stdio(tmp_path):
         sid, cid = text_of(looked).rsplit("verdicts for ", 1)[1].split(",")[0].split(": ")
         early = await client.call_tool("lens_note", {"session": sid, "observation": "Three buttons, the last label is "
                                                      "nearly invisible.", "close": True})
-        assert early.structured_content["status"] == "INCOMPLETE" and "closed" not in early.structured_content
+        assert early.structured_content["status"] == "INCOMPLETE" and early.structured_content["closed"] is False
+        assert "close=true" in early.structured_content["next"] and "lens_close" in early.structured_content["next"]
+        still_open = (await client.call_tool("lens_report", {})).structured_content["sessions"]
+        assert [row["session"] for row in still_open] == [sid]
         done = await client.call_tool("lens_note", {"session": sid, "observation": "The last label is nearly invisible.",
                                                     "verdicts": {cid: "real"}, "close": True})
         assert done.structured_content["status"] == "COMPLETE" and done.structured_content["closed"] is True
+        assert "next" not in done.structured_content
         assert "Quit to Desktop" in done.structured_content["handoff_markdown"]
         read = await client.call_tool("lens_ocr", {"session": path, "find": ["Options"]})
         assert 'FOUND "Options"' in text_of(read) and "Quit to Desktop" in text_of(read)
@@ -500,6 +658,34 @@ def test_look_then_one_note_over_stdio(tmp_path):
         relative = await client.call_tool("lens_look", {"images": ["m.png"]})
         assert relative.is_error and "absolute path" in text_of(relative)
     call("claude-code", body)
+
+
+def test_a_restarted_server_lists_notes_and_closes_what_the_last_one_left_open(tmp_path):
+    state = tmp_path / "state"
+    paths = [menu(tmp_path / name) for name in ("a.png", "b.png")]
+
+    async def look_at_both(client):
+        replies = [await client.call_tool("lens_look", {"images": [path], "checks": []}) for path in paths]
+        return [text_of(reply).split(" session ")[1].split()[0] for reply in replies]
+
+    async def finish(client):
+        async def invoke(name, **args):
+            reply = await client.call_tool(name, args)
+            assert not reply.is_error, text_of(reply)
+            return reply.structured_content
+
+        listing = await invoke("lens_report")
+        assert {row["session"]: row["storage"] for row in listing["sessions"]} == dict.fromkeys(ids, "disk")
+        noted = await invoke("lens_note", session=ids[0], close=True, observation=SEEN)
+        assert noted["status"] == "COMPLETE" and noted["closed"] is True
+        closed = await invoke("lens_close", session=ids[1])
+        assert closed["closed"] == ids[1] and closed["storage"] == "disk"
+        assert (await invoke("lens_report"))["counts"]["total_unclosed"] == 0
+
+    ids = call("claude-code", look_at_both, VISION_LENS_STATE=str(state))
+    assert {p.stem for p in state.iterdir()} == set(ids)
+    call("claude-code", finish, VISION_LENS_STATE=str(state))
+    assert not list(state.iterdir())
 
 
 # ---------------------------------------------------------------- native parts, judging ranges, memory at rest
@@ -533,8 +719,6 @@ def test_model_memory_is_given_back_and_reading_still_works(tmp_path):
 
 
 def test_rest_comes_once_per_quiet_spell_and_never_mid_call():
-    import time
-
     from vision_lens import server
     rests = []
     idle = server.IdleExit(4, exit_fn=lambda code: None, rest_fn=lambda: rests.append(1), rest_after=0.3)

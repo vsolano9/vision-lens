@@ -108,7 +108,12 @@ For reviews and ship gates, `lens_look(detail="full")` delivers every part of th
 `lens_note(..., close=true)` returns `COMPLETE` only when every part was looked at and every high or medium finding was
 judged `real`, `false: why` or `unsure: why`. Its `handoff_markdown` (source SHA-256, coverage, findings, dismissals with
 reasons) pastes straight into a PR or a handoff. Filler notes such as "looks fine" are refused. A full review needs a
-`question`: what the look is meant to settle.
+`question`, whatever its `profile`: what the look is meant to settle.
+
+An `INCOMPLETE` session stays open and the reply says `closed: false`: add what is missing in another note, or drop it
+with `lens_close`. `lens_report()` without a session lists the open ones: this server's, then the newest 50 that only a
+ledger on disk holds, from before a restart or of another agent's server, so close only your own. A server that starts
+deletes the ledgers nobody changed for 7 days.
 
 ### UI review
 

@@ -455,8 +455,11 @@ def _one(bench, ref, question, boxes, find, checks, detail, limit, consumer, ope
         rows.append(f"{s.profile} review: supply question, checklist_results for {s.checklist}, and ui_evidence "
                     "with native view ids (at least one magnified, use boxes). Include reasons for n/a. "
                     + " | ".join(f"{k}: {v}" for k, v in wb.UI_CHECKS.items()))
-    elif s.full_review and not s.profile:
-        rows.append("Full receipt needs a question. UI unreviewed: use profile='ui' or 'world-hud' on this session.")
+    elif s.full_review:
+        if wb.is_boilerplate(s.goal):
+            rows.append("Full receipt needs a specific question.")
+        if not s.profile:
+            rows.append("UI unreviewed: use profile='ui' or 'world-hud' on this session.")
     located, matches, unread, lost = [], [], False, False
     words, assets = find
     if words:

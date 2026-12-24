@@ -514,7 +514,8 @@ def lens_note(
         "For sprites, containment, siblings and clearance give a native view id then specific evidence or n/a reason, "
         "e.g. 'v002 Close icon inset by 4 px'. Cite at least one magnified view."))] = None,
     close: Annotated[bool, Field(description=(
-        "return status and handoff_markdown now; the session closes when its status is COMPLETE"))] = False,
+        "return status and handoff_markdown now; the session closes when its status is COMPLETE, else it stays open and "
+        "`closed` is false"))] = False,
 ) -> dict[str, Any]:
     """AFTER looking, attest what you saw: this is what makes an inspection checkable. Boilerplate such as "ok", "looks
     fine" or "no issues" is refused: say what you saw. Answers with what is still missing (tiles never seen at native
@@ -525,11 +526,13 @@ def lens_note(
           detail_fraction=cov["detail_observed_fraction"], pending=len(cov["pending_tiles"]))
     if close:
         report = bench.report(session)
-        result |= {"status": report["status"], "missing": report["status_reasons"],
+        done = report["status"] == "COMPLETE"
+        result |= {"status": report["status"], "closed": done, "missing": report["status_reasons"],
                    "ui_gate": report["ui_gate"], "handoff_markdown": report["handoff_markdown"]}
-        if report["status"] == "COMPLETE":
+        if done:
             bench.close(session)
-            result["closed"] = True
+        else:
+            result["next"] = "The session is still open: supply what is missing with close=true, or drop it with lens_close."
     return slim(result)
 
 
@@ -559,7 +562,8 @@ def lens_scan(
 @clear_errors
 def lens_report(
     session: Annotated[str | None, Field(description=(
-        "session id, or the absolute path of the image; omit to list every session on this server"))] = None,
+        "session id, or the absolute path of the image; omit to list the open sessions, those held only on disk "
+        "included"))] = None,
     include_views: Annotated[bool, Field(description="add every view receipt (large); default compact")] = False,
 ) -> dict[str, Any]:
     """status COMPLETE|INCOMPLETE, observations, localized findings, attested coverage, pending tiles, pending scan
@@ -567,6 +571,7 @@ def lens_report(
     Works after image memory is released."""
     report = bench.report(session, include_views)
     audit("report", session, sessions=len(report.get("sessions", [])) if session is None else None,
+          disk_persisted=report["counts"]["disk_persisted"] if session is None else None,
           detail_fraction=report["coverage"]["detail_observed_fraction"] if session else None)
     return slim(report)
 

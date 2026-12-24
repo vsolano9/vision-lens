@@ -3749,18 +3749,23 @@ def test_legacy_map_outputs_fit_model_budget(tmp_path, capsys, command):
                        .get_flattened_data())
 
 
-def test_inspect_tile_count_is_capped_before_planning(tmp_path, capsys):
-    import time
+def test_inspect_tile_count_is_capped_before_planning(tmp_path, capsys, monkeypatch):
     lens = pytest.importorskip("vision_lens.lens")
     p = tmp_path / "s.png"
     Image.new("RGB", (800, 800), (5, 5, 5)).save(p)
     with pytest.raises(SystemExit) as stop:
         lens.main(["inspect", str(p), "-o", str(tmp_path / "a"), "--tile", "1", "--max-tiles", str(10 ** 12)])
     assert "--max-tiles 1..256" in str(stop.value)
-    started = time.perf_counter()
+    outputs, resolved, realpath = 227, [], os.path.realpath         # 225 tiles, the overview and the index
+
+    def counted(path, **kwargs):
+        resolved.append(path)       # three times per output: planned, staged, its temporary file
+        assert len(resolved) <= 4 * outputs, "each output is compared with every earlier one again, which takes minutes"
+        return realpath(path, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", counted)
     lens.main(["inspect", str(p), "-o", str(tmp_path / "b"), "--tile", "1", "--max-tiles", "256"])
-    assert time.perf_counter() - started < 15          # 0.7 s here; 35 s when each check resolved every earlier output
-    assert 1 <= len(list((tmp_path / "b").glob("tile_*.png"))) <= 256
+    assert len(list((tmp_path / "b").iterdir())) == outputs <= len(resolved)
 
 
 @pytest.mark.parametrize("size", [(2_000_000, 1), (1, 2_000_000)])
