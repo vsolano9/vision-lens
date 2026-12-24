@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import sys
-import time
+import threading
 
 from PIL import Image
 
@@ -147,37 +147,47 @@ def read_response(proc, rid):
             return msg
 
 
-# The quiet period runs from the start of the server, and on a fully loaded machine a start took up to 18 s: this one
-# counts as busy until its first call ends.
-START = """from vision_lens import server
-server.idle.begin()
-end = server.idle.end
-server.idle.end = lambda: (end(), end())
+# The test moves the server's idle clock, so the speed of the machine decides nothing: it shows the largest number that
+# names a file in a folder. Once moved, each look at it is printed. No text model is loaded, because Windows can take a
+# minute to end a process that is loading one.
+START = """import os, sys
+from vision_lens import server
+def clock():
+    now = max(map(float, os.listdir(sys.argv[1])))
+    if now:
+        print("clock", now, file=sys.stderr, flush=True)
+    return now
+server.idle._clock, server.idle._last, server.warm_up = clock, 0, lambda: None
 server.main()"""
 
 
 def test_server_exits_while_stdin_stays_open(tmp_path):
     """The Codex case without the proxy: stdin is never closed, yet the server leaves after the quiet period."""
     source = tmp_path / "source.png"; Image.new("RGB", (20, 10), "blue").save(source)
+    hands = tmp_path / "clock"; hands.mkdir(); (hands / "0").touch()
     env = {**os.environ, server.IDLE_EXIT_ENV: "1.5"}
-    with subprocess.Popen([sys.executable, "-B", "-c", START], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-B", "-c", START, str(hands)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env=env) as proc:         # closes the pipes on the way out
+        hung = threading.Timer(120, proc.kill); hung.start()                # only a server that never leaves gets there
         try:
             rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "idle-test", "version": "1"}}})
             assert "result" in read_response(proc, 1)
             rpc(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-            called = time.monotonic()
             rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                        "params": {"name": "lens_open", "arguments": {"path": str(source)}}})
             opened = read_response(proc, 2)
             assert not opened["result"].get("isError"), opened
-            # stdin is still open here. The limit is for a server that never leaves: this one is loading its text model
-            # when it exits, and a fully loaded Windows machine then took up to 67 s to end the process.
-            assert proc.wait(timeout=240) == 0
-            assert time.monotonic() - called >= 1.5                  # not before the quiet period
+            (hands / "1.4").touch()                                  # the call ended at 0: still in the quiet period
+            looks = 0
+            while looks < 6:                                         # at most three a step of the watcher
+                line = proc.stderr.readline()
+                assert line, "the server left before its quiet period was over"
+                looks += line.startswith(b"clock 1.4")
+            (hands / "1.5").touch()
+            assert proc.wait() == 0                                  # stdin is still open here
             assert '"event": "idle_exit"' in proc.stderr.read().decode()
         finally:
+            hung.cancel()
             if proc.poll() is None:
                 proc.kill()
-

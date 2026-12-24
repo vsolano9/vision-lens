@@ -128,18 +128,23 @@ stretch at an integer ratio, a clean window and invalid input.
 ## Sessions on disk, 0.3.1
 
 All servers of one user share a ledger folder, and since 0.3.1 `lens_report()` reads the ledgers of other servers too.
-Windows refuses to replace a file while it is open, and to read one while it is being replaced; in these runs that
-lasted up to 0.3 s. So a refused file action on a ledger is tried again for up to a second. Two runs of 8 s each way on
-a fully loaded machine: one process saves a ledger in a loop, as every view and note does, and others list in a loop.
+Windows refuses to replace a file while it is open, and to read one while it is being replaced. So a refused file action
+on a ledger is tried again up to seven times, with 0.8 s of waiting in all. Fourteen runs of 30 s each way on a fully
+loaded machine: one process saves a ledger in a loop, as every view and note does, and two others list in a loop.
 
 | | One try | 0.3.1 |
 | --- | ---: | ---: |
-| Saves refused, each a failed tool call | 5.5% and 7.0% | 0 of 3,958 |
-| Listings that called the healthy ledger corrupt | 30% and 38% | 0 of 6,114 |
+| Saves refused, each a failed tool call | 27.3% of 196,665 | 1 of 138,076 |
+| Listings without the healthy session | 17.2% of 449,233 | 5 of 172,383 |
+
+Those five came at the instant of a replacement, when Windows can show neither the old file nor the new one. All ledgers
+of one listing share the 0.8 s: with 1, 20 and 200 ledgers locked by another program, a listing on the same machine
+took 1.2, 1.0 and 1.0 s (medians).
 
 `tests/test_look.py` keeps a ledger open during a note and a close and refuses its first reads. It also checks that an
-evicted session leaves no ledger unless something was noted in it, here or by another server, that a listing loads
-nothing, and that a restarted server can note in and close what the last one left open.
+evicted session leaves its ledger behind when another server opened or changed it or something was noted in it, that a
+listing or a report loads nothing, that a damaged ledger or a folder that cannot be listed spoils no listing and is
+named in it, and that a restarted server can note in and close what the last one left open.
 
 ## A full inspection through stdio
 

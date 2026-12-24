@@ -40,10 +40,12 @@ explicit row/column canvas, so empty scanlines, odd RLE4 absolute runs and run p
 every run and delta is bounds-checked before writing; QOI: the colour index after a run, decoding bounded to the pixel payload with the end marker validated). Sources max 100 MB / 20 MP, 10,000 pages; the limit is checked before
 anything is decoded (GIF canvases and ICO payloads are measured from the file before Pillow opens it; a test proves
 every other accepted format opens lazily). Up to 256 tiles of 128-960 px
-(default 640, overlapping). Session ledgers (views, notes, findings) are kept for 256 sessions; images are
+(default 640, overlapping). A server holds the 256 sessions used last; images are
 evicted beyond 32 MP resident and reload on demand after a SHA-256 check (a changed file is refused, notes stay
-reportable). 1024 views per session, 16 notes per view, 32 findings per note. Total process memory is higher than
-resident source pixels.
+reportable). A session's ledger (views, notes, findings) stays on disk until the session is closed, until nobody has
+changed it for 7 days, or until it drops out of the 256 of the server that opened it with nothing noted in it and no
+change by another server. 1024 views per session, 16 notes per view, 32 findings per note. Total process memory is
+higher than resident source pixels.
 
 Video (`.mp4 .mov .m4v .webm .mkv .avi .ts .mpg .wmv .flv`, `video.py`, PyAV): the frame shown at the asked second, counted from the first
 frame; rotation metadata applied, HD without a colour tag read as BT.709, HDR not tone-mapped. The receipt names the

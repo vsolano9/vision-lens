@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -314,7 +315,8 @@ def test_a_session_read_back_from_disk_counts_against_the_cap(tmp_path, monkeypa
     stored = Workbench(state).open(path)["session"]
     b = Workbench(state)
     live = [b.open(path)["session"] for _ in range(2)]
-    assert b.report(stored)["session"] == stored and list(b.sessions) == [live[1], stored]
+    b.view(stored)
+    assert list(b.sessions) == [live[1], stored]
 
 
 def test_eviction_keeps_a_ledger_another_server_noted_on(tmp_path, monkeypatch):
@@ -327,6 +329,40 @@ def test_eviction_keeps_a_ledger_another_server_noted_on(tmp_path, monkeypatch):
     other.note(sid, None, SEEN)
     b.open(path)
     assert sid not in b.sessions and SEEN in Workbench(state).report(sid)["handoff_markdown"]
+
+
+def test_a_note_another_server_saves_right_after_this_ones_save_is_seen(tmp_path, monkeypatch):
+    state, path, replace = tmp_path / "state", menu(tmp_path / "m.png"), os.replace
+    b, other = Workbench(state), Workbench(state)
+    sid = b.open(path)["session"]
+
+    def then_the_other_notes(source, target):
+        monkeypatch.setattr(os, "replace", replace)
+        replace(source, target)
+        other.note(sid, None, SEEN)
+        later = time.time_ns() + 10**9
+        os.utime(target, ns=(later, later))
+
+    monkeypatch.setattr(os, "replace", then_the_other_notes)
+    b.view(sid)
+    assert SEEN in b.report(sid)["handoff_markdown"]
+
+
+def test_another_servers_session_is_read_without_taking_it_over_and_outlives_its_use_here(tmp_path, monkeypatch):
+    """Nothing is noted in either session yet: only the server that opened one may let its ledger go."""
+    monkeypatch.setattr(wb, "MAX_SESSIONS", 2)
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    b, other = Workbench(state), Workbench(state)
+    read, used = (other.open(path)["session"] for _ in range(2))
+    other.view(read)
+    assert b.report(read)["coverage"]["delivered_views"] == 1 and not b.sessions
+    assert {row["session"]: row["storage"] for row in b.report()["sessions"]} == {read: "disk", used: "disk"}
+    b.view(used)
+    live = [b.open(path)["session"] for _ in range(2)]
+    assert list(b.sessions) == live
+    restarted = Workbench(state)
+    for sid in (read, used):
+        assert restarted.note(sid, None, SEEN)["session"] == sid
 
 
 def test_the_listing_adds_sessions_only_the_disk_holds_newest_first(tmp_path, monkeypatch):
@@ -347,6 +383,7 @@ def test_the_listing_adds_sessions_only_the_disk_holds_newest_first(tmp_path, mo
     assert all(row["storage"] == "disk" and row["age_seconds"] >= 5 for row in listing["sessions"][1:])
     assert listing["counts"] == {"in_memory": 1, "disk_persisted": 4, "disk_listed": 4, "disk_omitted": 0,
                                  "total_unclosed": 5}
+    assert not (listing["corrupt_ledgers"] or listing["unreadable_ledgers"] or listing["folder_problem"])
 
     monkeypatch.setattr(wb, "MAX_REPORT_DISK_SESSIONS", 2)
     capped = b.report()
@@ -354,21 +391,104 @@ def test_the_listing_adds_sessions_only_the_disk_holds_newest_first(tmp_path, mo
     assert [capped["counts"][k] for k in ("disk_persisted", "disk_listed", "disk_omitted")] == [4, 2, 2]
 
 
-@pytest.mark.parametrize("damage", ["cut off", "another file", "a field missing"])
-def test_a_file_that_is_no_ledger_is_counted_and_can_be_closed(tmp_path, damage):
-    state = tmp_path / "state"
-    sid = Workbench(state).open(menu(tmp_path / "m.png"))["session"]
+@pytest.mark.parametrize("damage", [
+    pytest.param(lambda ledger: json.dumps(ledger)[:-1], id="cut off"),
+    pytest.param(lambda ledger: "[]", id="another file"),
+    pytest.param(lambda ledger: "[" * 100_000, id="nested too deep"),
+    pytest.param(lambda ledger: json.dumps(ledger | {"id": "0" * 16}), id="of another session"),
+    pytest.param(lambda ledger: json.dumps({k: v for k, v in ledger.items() if k != "tiles"}), id="no tiles"),
+    pytest.param(lambda ledger: json.dumps(ledger | {"tiles": [{"id": "r0c0"}]}), id="a tile without its core"),
+    pytest.param(lambda ledger: json.dumps(ledger | {"views": None}), id="null for the views"),
+    pytest.param(lambda ledger: json.dumps(ledger | {"goal": 5}), id="a number for the goal"),
+    pytest.param(lambda ledger: json.dumps(ledger | {"source": {"path": "m.png"}}), id="a picture without its size"),
+    pytest.param(lambda ledger: json.dumps(ledger | {"source": {name: value for name, value in ledger["source"].items()
+                                                               if name != "page"}}), id="a picture without its page"),
+])
+def test_a_file_that_is_no_ledger_spoils_no_listing_and_can_be_closed(tmp_path, damage):
+    state, path = tmp_path / "state", menu(tmp_path / "m.png")
+    other = Workbench(state)
+    healthy, sid = (other.open(path)["session"] for _ in range(2))
     ledger = state / f"{sid}.json"
-    whole = ledger.read_text("utf-8")
-    without = {name: value for name, value in json.loads(whole).items() if name != "tiles"}
-    ledger.write_text({"cut off": whole[:-1], "another file": "[]", "a field missing": json.dumps(without)}[damage], "utf-8")
+    ledger.write_text(damage(json.loads(ledger.read_text("utf-8"))), "utf-8")
     b = Workbench(state)
     listing = b.report()
-    assert listing["sessions"] == [] and listing["counts"]["corrupt_ledgers"] == 1
-    assert b.close(sid)["status"] == "CORRUPT" and not list(state.iterdir())
+    assert [row["session"] for row in listing["sessions"]] == [healthy] and listing["counts"]["total_unclosed"] == 1
+    assert listing["corrupt_ledgers"] == [sid] and not listing["unreadable_ledgers"]
+    for use in (b.report, b.view):
+        with pytest.raises(ValueError, match="no session ledger"):
+            use(sid)
+    assert b.close(sid)["status"] == "CORRUPT" and [p.stem for p in state.iterdir()] == [healthy]
     for gone in (b.report, b.close):
         with pytest.raises(ValueError, match="unknown session"):
             gone(sid)
+
+
+def test_a_folder_that_cannot_be_listed_spoils_no_listing(tmp_path, monkeypatch):
+    b = Workbench(tmp_path / "state")
+    live = b.open(menu(tmp_path / "m.png"))["session"]
+
+    def refused(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(os, "scandir", refused)
+    listing = b.report()
+    assert [row["session"] for row in listing["sessions"]] == [live]
+    assert "cannot be listed" in listing["folder_problem"] and "Permission denied" in listing["folder_problem"]
+
+
+def test_a_listing_waits_for_all_busy_ledgers_no_longer_than_for_one(tmp_path, monkeypatch):
+    """It holds the server's lock meanwhile, so every other call waits too."""
+    state, path, read_text, waited = tmp_path / "state", menu(tmp_path / "m.png"), Path.read_text, []
+    other, now = Workbench(state), time.time_ns()
+    ids = [other.open(path)["session"] for _ in range(8)]
+    for age, sid in enumerate(ids):
+        os.utime(state / f"{sid}.json", ns=(now - age * 10**9,) * 2)
+
+    def locked(self, *args, **kwargs):
+        if self.stem != ids[5]:
+            raise PermissionError(13, "Permission denied", str(self))
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    monkeypatch.setattr(wb, "clock", SimpleNamespace(time=time.time, sleep=waited.append))
+    monkeypatch.setattr(wb, "MAX_REPORT_DISK_SESSIONS", 6)
+    listing = Workbench(state).report()
+    assert [row["session"] for row in listing["sessions"]] == [ids[5]]
+    assert listing["unreadable_ledgers"] == ids[:5] and not listing["corrupt_ledgers"]
+    assert listing["counts"] == {"in_memory": 0, "disk_persisted": 8, "disk_listed": 1, "disk_omitted": 2,
+                                 "total_unclosed": 8}
+    assert waited == list(wb.LEDGER_WAITS) and sum(waited) < 1
+
+
+@pytest.mark.parametrize("failure", [PermissionError(13, "Permission denied"), KeyboardInterrupt()],
+                         ids=["refused", "interrupted"])
+def test_a_failed_save_leaves_no_temporary_file(tmp_path, monkeypatch, failure):
+    state = tmp_path / "state"
+    b = Workbench(state)
+    sid = b.open(menu(tmp_path / "m.png"))["session"]
+
+    def fail(source, target):
+        raise failure
+
+    monkeypatch.setattr(wb, "LEDGER_WAITS", ())
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(type(failure)):
+        b.view(sid)
+    assert [p.name for p in state.iterdir()] == [f"{sid}.json"]
+
+
+def test_a_server_that_starts_deletes_old_ledgers_and_no_other_file(tmp_path):
+    state = tmp_path / "state"
+    b = Workbench(state)
+    old, young = (b.open(menu(tmp_path / "m.png"))["session"] for _ in range(2))
+    temp, others = f"{old}.{'ab' * 4}.tmp", {"options.json", "download.tmp", f"{old}.txt"}
+    for name in (temp, *others):
+        (state / name).touch()
+    long_ago = time.time() - (wb.LEDGER_DAYS + 1) * 86400
+    for name in (f"{old}.json", temp, *others):
+        os.utime(state / name, (long_ago, long_ago))
+    Workbench(state)
+    assert {p.name for p in state.iterdir()} == {f"{young}.json", *others}
 
 
 def test_a_ledger_another_server_is_reading_can_still_be_saved_and_closed(tmp_path):
@@ -403,8 +523,10 @@ def test_a_ledger_that_is_being_replaced_is_no_corrupt_one(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "read_text", busy)
     refusals[0] = 3
     listing = Workbench(state).report()
-    assert [row["session"] for row in listing["sessions"]] == [sid] and "corrupt_ledgers" not in listing["counts"]
+    assert [row["session"] for row in listing["sessions"]] == [sid] and not listing["unreadable_ledgers"]
     refusals[0] = 1000                                              # one that stays locked is not thrown away either
+    listing = Workbench(state).report()
+    assert listing["unreadable_ledgers"] == [sid] and not listing["corrupt_ledgers"]
     with pytest.raises(PermissionError):
         Workbench(state).close(sid)
     refusals[0] = 3

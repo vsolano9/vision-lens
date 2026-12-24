@@ -24,9 +24,11 @@ import time as clock
 import zlib
 from array import array
 from collections import OrderedDict
-from dataclasses import dataclass, field, fields
+from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 from pathlib import Path
+from typing import get_type_hints
 from urllib.parse import unquote, urlparse
 
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFont, ImageMath, ImageOps, UnidentifiedImageError
@@ -39,8 +41,8 @@ MAX_RESIDENT_PIXELS = 32_000_000
 MAX_BYTES = 100_000_000
 MAX_VIEWS = 1024             # 256 tiles + overview, with headroom for zooms and aids
 MAX_NOTES_PER_VIEW = 16
-MAX_SESSIONS = 256           # ledgers kept; images are evicted and reloaded independently
-MAX_REPORT_DISK_SESSIONS = 50  # sessions held only on disk that one lens_report() lists; the rest are counted
+MAX_SESSIONS = 256           # sessions one server holds; images are evicted and reloaded independently
+MAX_REPORT_DISK_SESSIONS = 50  # ledgers of sessions held only on disk that one lens_report() reads; the rest are counted
 MAX_PAGES = 10_000
 MAX_ZOOM = 16
 MAX_GOAL = 4000
@@ -2961,12 +2963,15 @@ class Session:
     verdicts: dict = field(default_factory=dict)    # candidate id -> {"verdict", "reason"}
     grid: dict | None = None                        # the last cell grid shown or named: cell names resolve on it
     stamp: int = 0                                  # mtime of the stored ledger this copy was read from
+    own: bool = False                               # opened by this server, and changed by no other one since
 
 
 VERDICTS = ("real", "false", "unsure")
 LEDGER_DAYS = 7
-LEDGER_FIELDS = tuple(f.name for f in fields(Session) if f.name not in ("image", "stamp"))
+LEDGER_FIELDS = {name: kind for name, kind in get_type_hints(Session).items() if name not in ("image", "stamp", "own")}
+LEDGER_WAITS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4)    # seconds before each further try of a refused file action
 SESSION_ID = re.compile(r"[0-9a-f]{8,32}")
+LEDGER_FILE = re.compile(r"[0-9a-f]{8,32}(\.json|\.[0-9a-f]{8}\.tmp)")
 
 
 UI_CHECKS = {
@@ -3062,15 +3067,19 @@ def _md(text, table=False):
     return f"{fence}{pad}{s}{pad}{fence}"
 
 
-def _when_free(action):
+def _when_free(action, waits=None):
     """A file action on a ledger, tried again for up to a second: Windows refuses to replace or remove a file another
-    server is reading, and to read one that is being replaced."""
-    for wait in (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4):
+    server is reading, and to read one that is being replaced. Actions that share an iterator of `waits` share the
+    second."""
+    waits = iter(LEDGER_WAITS) if waits is None else waits
+    while True:
         try:
             return action()
         except PermissionError:
-            clock.sleep(wait)
-    return action()
+            wait = next(waits, None)
+            if wait is None:
+                raise
+        clock.sleep(wait)
 
 
 class Workbench:
@@ -3084,9 +3093,9 @@ class Workbench:
         if self.state:
             self.state.mkdir(parents=True, exist_ok=True)
             oldest = clock.time() - LEDGER_DAYS * 86400
-            for path in self.state.glob("*.json"):
+            for path in self.state.glob("*.*"):
                 try:
-                    if path.stat().st_mtime < oldest:
+                    if LEDGER_FILE.fullmatch(path.name) and path.stat().st_mtime < oldest:
                         path.unlink()
                 except OSError:
                     continue    # another server removed it first
@@ -3099,25 +3108,42 @@ class Workbench:
             return
         data = {name: getattr(s, name) for name in LEDGER_FIELDS}
         temp = self.state / f"{s.id}.{secrets.token_hex(4)}.tmp"
-        temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        _when_free(lambda: os.replace(temp, self._ledger(s.id)))
-        s.stamp = self._ledger(s.id).stat().st_mtime_ns
+        try:
+            temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            stamp = temp.stat().st_mtime_ns     # of this version: another server may replace the ledger right after
+            _when_free(lambda: os.replace(temp, self._ledger(s.id)))
+        finally:
+            with suppress(OSError):
+                temp.unlink()                   # only a save that failed left it there
+        s.stamp = stamp
 
-    def _read_ledger(self, sid, image=None):
-        """The stored session `sid`, or None when the folder has no such file. ValueError: the file is no ledger."""
+    def _read_ledger(self, sid, image=None, waits=None):
+        """The stored session `sid`, or None when the folder has no such file. ValueError: no session can be made of the
+        file, because a field is missing or of another type, or because it cannot be listed or reported."""
         path = self._ledger(sid)
         try:
-            stamp, text = _when_free(lambda: (path.stat().st_mtime_ns, path.read_text(encoding="utf-8")))
+            stamp, text = _when_free(lambda: (path.stat().st_mtime_ns, path.read_text(encoding="utf-8")), waits)
         except FileNotFoundError:
             return None
-        data = json.loads(text)
-        if not isinstance(data, dict) or data.get("id") != sid or not isinstance(data.get("source"), dict) \
-                or not {"path", "width", "height", "page", "sha256"} <= data["source"].keys():
-            raise ValueError(f"{path.name} is not the ledger of a session")
         try:
-            return Session(image=image, stamp=stamp, **{k: v for k, v in data.items() if k in LEDGER_FIELDS})
-        except TypeError as exc:                                    # a field every session has is missing
-            raise ValueError(f"{path.name} is not the ledger of a session ({exc})") from None
+            data = {name: value for name, value in json.loads(text).items() if name in LEDGER_FIELDS}
+            wrong = [name for name, value in data.items() if not isinstance(value, LEDGER_FIELDS[name])]
+            if wrong or data["id"] != sid:
+                raise ValueError(f"wrong {', '.join(wrong) or 'id'}")
+            s = Session(image=image, stamp=stamp, **data)
+            self._summary(s)
+            self._session_report(s)
+        except (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError) as exc:
+            raise ValueError(f"the file of session {sid!r} is no session ledger ({type(exc).__name__}: {exc}); lens_close "
+                             "deletes it") from None
+        return s
+
+    def _stored(self, session):
+        """The session when only the folder holds it: read, not loaded, since loading one could push a live session out
+        of memory and would make another server's session look like this server's own."""
+        if self.state and isinstance(session, str) and session not in self.sessions and SESSION_ID.fullmatch(session):
+            return self._read_ledger(session)
+        return None
 
     def _restore(self, sid):
         """The stored ledger when this process has none, or an older copy of it."""
@@ -3129,19 +3155,21 @@ class Workbench:
                 return
             stored = self._read_ledger(sid, held.image if held else None)
         except (OSError, ValueError):
-            return
+            if held:
+                return                  # the copy here still serves
+            raise
         if stored:
             self.sessions[sid] = stored
             self._trim_sessions()
 
     def _trim_sessions(self):
-        """Hold the MAX_SESSIONS used last. An evicted session nobody noted anything in leaves no ledger behind, unless
-        another server changed that ledger since this one last did: a note may be in it."""
+        """Hold the MAX_SESSIONS used last. An evicted session takes its ledger along only when this server opened it, no
+        other server changed it and nobody noted anything in it. Any other ledger may still be needed elsewhere."""
         while len(self.sessions) > MAX_SESSIONS:
             _, old = self.sessions.popitem(last=False)
             if old.image is not None:
                 old.image.close()
-            if self.state and not old.notes:
+            if self.state and old.own and not old.notes:
                 path = self._ledger(old.id)
                 try:
                     if path.stat().st_mtime_ns == old.stamp:
@@ -3266,7 +3294,7 @@ class Workbench:
         self.sessions[sid] = Session(sid, img, source, tiles, goal, frame,
                                      {"page": source["page"], "high_bit": high_bit,
                                       **({"time": source["video"]["requested_seconds"]} if "video" in source else {})},
-                                     consumer=consumer, profile=profile, checklist=items)
+                                     consumer=consumer, profile=profile, checklist=items, own=True)
         self._save(self.sessions[sid])
         self._evict({sid})
         self._trim_sessions()
@@ -3761,48 +3789,56 @@ class Workbench:
                 "high/medium candidates must each be viewed at native scale and noted after the scan"}
 
     def _stored_summaries(self):
-        """(rows, how many more there are, how many files are no ledger) for the sessions only the folder holds, newest
-        first. They are read, not loaded: a listing pushes no live session out of memory."""
-        found = []
-        if self.state and self.state.is_dir():
-            with os.scandir(self.state) as entries:
-                for entry in entries:
-                    sid, suffix = os.path.splitext(entry.name)
-                    if suffix != ".json" or not SESSION_ID.fullmatch(sid) or sid in self.sessions or not entry.is_file():
-                        continue
-                    try:
-                        found.append((entry.stat().st_mtime_ns, sid))
-                    except OSError:
-                        continue    # another server closed it meanwhile
-        found.sort(key=lambda f: (-f[0], f[1]))
-        rows, corrupt = [], 0
-        for n, (changed_ns, sid) in enumerate(found):
-            if len(rows) == MAX_REPORT_DISK_SESSIONS:
-                return rows, len(found) - n, corrupt
+        """What only the folder holds, newest first: (rows, corrupt, unreadable, omitted, problem). Each of the newest
+        MAX_REPORT_DISK_SESSIONS files gives a row, or its id when no session can be made of it or it was refused just
+        now; the others are counted. `problem` says why the folder cannot be listed. Files are read, not loaded, and
+        all of them together are waited for no longer than one is elsewhere."""
+        found, problem = [], None
+        if self.state:
             try:
-                s = self._read_ledger(sid)
-            except (OSError, ValueError):
-                corrupt += 1
-                continue
-            if s:                   # None: another server closed it meanwhile
-                rows.append(self._summary(s, age_seconds=round(max(0.0, clock.time() - changed_ns / 1e9), 1)))
-        return rows, 0, corrupt
+                with os.scandir(self.state) as entries:
+                    for entry in entries:
+                        sid, suffix = os.path.splitext(entry.name)
+                        if suffix == ".json" and SESSION_ID.fullmatch(sid) and sid not in self.sessions and entry.is_file():
+                            with suppress(FileNotFoundError):       # another server closed it meanwhile
+                                found.append((entry.stat().st_mtime_ns, sid))
+            except FileNotFoundError:
+                pass                                                # no folder: nothing is stored
+            except OSError as exc:
+                problem = f"the ledger folder cannot be listed, so sessions held only on disk are missing here ({exc})"
+        found.sort(key=lambda f: (-f[0], f[1]))
+        rows, corrupt, unreadable, waits = [], [], [], iter(LEDGER_WAITS)
+        for changed_ns, sid in found[:MAX_REPORT_DISK_SESSIONS]:
+            try:
+                s = self._read_ledger(sid, waits=waits)
+            except ValueError:
+                corrupt.append(sid)
+            except OSError:
+                unreadable.append(sid)
+            else:
+                if s:                                               # None: another server closed it meanwhile
+                    rows.append(self._summary(s, age_seconds=round(max(0.0, clock.time() - changed_ns / 1e9), 1)))
+        return rows, corrupt, unreadable, max(0, len(found) - MAX_REPORT_DISK_SESSIONS), problem
 
     @synchronized
     def report(self, session=None, include_views=False):
         """The full report of one session, or a row for each open one when none is named."""
         if session is not None:
-            return self._session_report(self.get(session), include_views)
+            return self._session_report(self._stored(session) or self.get(session), include_views)
         held = [self._summary(s) for s in reversed(self.sessions.values())]
-        stored, omitted, corrupt = self._stored_summaries()
-        return {"sessions": held + stored,
-                "counts": {"in_memory": len(held), "disk_persisted": len(stored) + omitted, "disk_listed": len(stored),
-                           "disk_omitted": omitted, "total_unclosed": len(held) + len(stored) + omitted,
-                           **({"corrupt_ledgers": corrupt} if corrupt else {})},
-                "meaning": f"this server's sessions, most recently used first, then up to {MAX_REPORT_DISK_SESSIONS} held "
-                           "only on disk, newest first: from before a restart, or another agent's, whose server may "
-                           "still use them. Pass a session id for its full report; lens_close(session) drops it, so "
-                           "close only your own"}
+        rows, corrupt, unreadable, omitted, problem = self._stored_summaries()
+        on_disk = len(rows) + len(unreadable) + omitted
+        return {"sessions": held + rows,
+                "counts": {"in_memory": len(held), "disk_persisted": on_disk, "disk_listed": len(rows),
+                           "disk_omitted": omitted, "total_unclosed": len(held) + on_disk},
+                "corrupt_ledgers": corrupt, "unreadable_ledgers": unreadable, "folder_problem": problem,
+                "meaning": "the sessions this server holds, most recently used first, then up to "
+                           f"{MAX_REPORT_DISK_SESSIONS} held only on disk, newest first: from before a restart, or another "
+                           "agent's, whose server may still use them. Pass a session id for its full report; "
+                           "lens_close(session) drops it, so close only your own"
+                           + ("; corrupt_ledgers: no session can be made of these files, lens_close(id) deletes one"
+                              if corrupt else "")
+                           + ("; unreadable_ledgers: busy or refused just now, list again" if unreadable else "")}
 
     def _session_report(self, s, include_views=False):
         cov = self._coverage(s)
@@ -3925,16 +3961,13 @@ class Workbench:
 
     @synchronized
     def close(self, session):
-        stored = None
-        if self.state and isinstance(session, str) and session not in self.sessions and SESSION_ID.fullmatch(session):
-            # Straight from the folder: loading it could push a live session out of memory.
-            try:
-                stored = self._read_ledger(session)
-            except ValueError:
-                _when_free(lambda: self._ledger(session).unlink(missing_ok=True))
-                return {"closed": session, "storage": "disk", "status": "CORRUPT", "ui_gate": "UNREVIEWED",
-                        "handoff_markdown": f"### Vision Lens: `{session}`\n- Status: CORRUPT (its file on disk was no "
-                                            "session ledger and is removed)"}
+        try:
+            stored = self._stored(session)
+        except ValueError:
+            _when_free(lambda: self._ledger(session).unlink(missing_ok=True))
+            return {"closed": session, "storage": "disk", "status": "CORRUPT", "ui_gate": "UNREVIEWED",
+                    "handoff_markdown": f"### Vision Lens: `{session}`\n- Status: CORRUPT (its file on disk was no session "
+                                        "ledger and is removed)"}
         s = stored or self.get(session)
         report = self._session_report(s)
         if self.state:
