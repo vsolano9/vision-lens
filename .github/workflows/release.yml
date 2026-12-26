@@ -13,7 +13,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
       - name: Build with the OCR model inside
@@ -22,4 +22,4 @@ jobs:
           uv build --sdist && uv build --wheel   # wheel from the tree: the sdist leaves the model out
       - name: Tag matches the package version
         run: test "v$(uv run --no-project --with dist/*.whl python -c 'import vision_lens; print(vision_lens.__version__)')" = "$GITHUB_REF_NAME"
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
